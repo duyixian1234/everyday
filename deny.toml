@@ -46,4 +46,21 @@ version = 2
 unmaintained = "all"
 ignore = [
     "RUSTSEC-2025-0052", # async-std discontinued — via async-imap (mail module)
+    # 2026-12-03 triage: the 21 security-class advisories that appeared in the
+    # RustSec DB were cleared by `cargo update` (rustls 0.23.47, lettre 0.11.25,
+    # rmcp 3.12.1, domain 0.12.3, tokio 1.54.1, url 2.5.9, libsqlite3-sys 0.40.0,
+    # webpki-roots 1.0.12, ctutils 0.4.8, ...). The five below have **no fixed
+    # version at all** ("No safe upgrade is available"), so they cannot be
+    # cleared by updating — only by dropping the dependent crate.
+    "RUSTSEC-2026-0543", # chrono unmaintained — direct dep (+ async-imap, croner, feed-rs, icalendar, rmcp); no maintained drop-in with chrono's Local/TimeZone surface; migration is a separate ADR-scale task
+    "RUSTSEC-2026-0441", # pin-utils unmaintained — via async-imap → async-std; async-imap is the only IMAP client in its ecosystem
+    "RUSTSEC-2026-0370", # zvariant unmaintained — via keyring → zbus (Linux secret-service credential store)
+    "RUSTSEC-2026-0371", # zbus_names unmaintained — same keyring/zbus chain
+    "RUSTSEC-2026-0372", # zvariant_derive unmaintained — same keyring/zbus chain
 ]
+
+# Removed 2026-12-03: RUSTSEC-2024-0388 (derivative), RUSTSEC-2024-0384
+# (instant), RUSTSEC-2024-0370 (proc-macro-error) are no longer in the
+# dependency tree, so their ignore entries were dead config. cargo-deny does
+# not warn about stale ignores; they were re-checked with `cargo tree -i`.
+

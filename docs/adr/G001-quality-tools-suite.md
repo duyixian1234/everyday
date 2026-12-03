@@ -83,9 +83,37 @@ not a severity. Policy: `unmaintained = "all"` + explicit `ignore` entries, so
 | RUSTSEC | Crate | Chain | Accepted because |
 | --- | --- | --- | --- |
 | RUSTSEC-2025-0052 | async-std | async-imap (mail module) | async-imap's only async runtime; no drop-in replacement in its ecosystem |
-| RUSTSEC-2024-0388 | derivative | keyring → zbus → secret-service (Linux credentials) | transitive; zbus is the standard secret-service client |
-| RUSTSEC-2024-0384 | instant | zbus → futures-lite chain | transitive; maintained fork (`instant` → `web-time`) not yet adopted upstream |
-| RUSTSEC-2024-0370 | proc-macro-error | tabled_derive → tabled (table output) | transitive; tabled upgrade (batch 2) may clear it |
+| RUSTSEC-2026-0543 | chrono | **direct dep** + async-imap / croner / feed-rs / icalendar / rmcp | no safe upgrade exists (`chrono` unmaintained); its `Local` / `TimeZone` / DST-boundary surface ([R004](R004-dst-boundary-dates.md)) has no drop-in replacement — migration to `jiff`/`time` is ADR-scale, separate task |
+| RUSTSEC-2026-0441 | pin-utils | async-imap → async-std | no safe upgrade exists; async-imap is the only IMAP client in its ecosystem |
+| RUSTSEC-2026-0370 | zvariant | keyring → zbus → secret-service (Linux credentials) | no safe upgrade exists; zbus is the standard secret-service client |
+| RUSTSEC-2026-0371 | zbus_names | keyring → zbus (Linux credentials) | same chain as zvariant |
+| RUSTSEC-2026-0372 | zvariant_derive | keyring → zbus (Linux credentials) | same chain as zvariant |
+
+**Stale ignores removed (2026-12-03).** `RUSTSEC-2024-0388` (derivative),
+`RUSTSEC-2024-0384` (instant) and `RUSTSEC-2024-0370` (proc-macro-error) are no
+longer in the dependency tree — their ignore entries were dead config.
+cargo-deny does not warn about ignores that match nothing, so an ignore list
+silently rots; re-check with `cargo tree -i <crate>` when touching this table.
+
+## cargo-deny advisory sweep (2026-12-03)
+
+The RustSec DB gained 26 findings against the locked graph, breaking the CI
+`cargo-deny` job on an unrelated patch release. Split by class:
+
+- **21 security-class → cleared by `cargo update`**, no code change:
+  `rustls` 0.23.47 (4×), `lettre` 0.11.25 (6× SMTP injection/DoS),
+  `rmcp` 3.12.1 (3×), `domain` 0.12.3, `tokio` 1.54.1, `url` 2.5.9,
+  `libsqlite3-sys` 0.40.0, `rustls-webpki` 0.103.17, `webpki-roots` 1.0.12,
+  `webpki-root-certs` 1.0.12, `ctutils` 0.4.8.
+- **5 unmaintained → accepted** (table above). All report *"No safe upgrade is
+  available"*, so no lockfile change can clear them; only dropping the
+  dependent crate would.
+
+Policy this validates: `unmaintained = "all"` + explicit `ignore` keeps the
+security gate a hard error while forcing each `unmaintained` acceptance to be
+reviewed and written down. `just deny` is the enforcement point, and it must
+be run *after* `cargo update` at release time — the DB moves independently of
+our code.
 
 ## git-cliff scope boundary
 

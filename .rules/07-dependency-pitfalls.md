@@ -151,20 +151,22 @@ were promoted to ADRs instead — linked where they exist.
 
 ## Duplicate transitive versions (accepted, not actionable)
 
-`cargo deny check bans` reports ~27 duplicate-version warnings. They are **warnings,
-not failures** (`multiple-versions = "warn"` in `deny.toml`), and they are **upstream
-major-version splits that cannot be resolved from `Cargo.toml`**. Do not "fix" them by
-pinning — each was traced, and every old version comes from a transitive dependency:
+`cargo deny check bans` reports 25 duplicate-version warnings (as of 2026-12-03).
+They are **warnings, not failures** (`multiple-versions = "warn"` in `deny.toml`),
+and they are **upstream major-version splits that cannot be resolved from
+`Cargo.toml`**. Do not "fix" them by pinning — each was traced, and every old
+version comes from a transitive dependency:
 
 | Duplicate | Old version comes from |
 | --- | --- |
-| `windows-sys` 0.45 + 0.52 + 0.61 | `jni 0.21` (→ `rustls-platform-verifier` → reqwest), `ring 0.17`, our own `0.61` |
+| `windows-sys` 0.45 + 0.52 + 0.61 + 0.101 | `jni 0.21` (→ `rustls-platform-verifier` → reqwest), `ring 0.17`, our own `0.61`, and `anstream`/`dirs-sys` pulling `0.101` |
 | `thiserror` 1 + 2 | `async-imap 0.11`, `jni 0.21` |
 | `base64` 0.22 + 0.23 | `async-imap`, `charset` (mailparse), `hyper-util` |
 | `sha2` 0.10 + 0.11 | `sqlx-core 0.9` |
 | `tower-http` 0.6 + 0.7 | `reqwest 0.13`'s internal use |
+| `jiff` 0.2 + 1.x | `domain 0.12` (→ libdav) still on 0.2; `rmcp 3.12` on 1.x |
 | `getrandom` 0.2 + 0.4 | `ring 0.17`, `redox_users` (dirs-sys) |
-| `syn` 2 + 3, `darling`, `nom`, `hashbrown`, `digest`, `block-buffer`, `cpufeatures`, `crypto-common`, `event-listener`, `async-channel` | mixed build-time (proc-macro) vs runtime strata — a proc-macro's `syn 2` and a runtime `syn 3` cannot unify |
+| `syn` 2 + 3, `darling`, `nom`, `hashbrown`, `event-listener`, `async-channel` | mixed build-time (proc-macro) vs runtime strata — a proc-macro's `syn 2` and a runtime `syn 3` cannot unify |
 
 - **`windows-sys 0.45` cannot be removed.** It reaches us only via
   `rustls-platform-verifier 0.6.2` → `jni 0.21.1`, whose Windows dep is
