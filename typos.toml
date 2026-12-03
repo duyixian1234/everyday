@@ -18,3 +18,5 @@ omitable = "omitable"  # clap subcommand param (cli.rs)
 propert = "propert"    # "propert(ies)" intentional suffix notation in log copy
 mis = "mis"            # "mis-split" hyphenated word (docs)
 fo = "fo"              # Windows tasklist /FO CSV output-format flag (daemon/state.rs)
+flate = "flate"        # `flate2` = zlib/deflate codec crate name (reqwest chain);
+                       # typos splits the crate name at the trailing digit

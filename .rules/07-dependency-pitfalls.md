@@ -99,6 +99,21 @@
 - Output is CRLF; `NaiveDateTime::and_utc()` returns `DateTime<Utc>` (not
   `Option`).
 
+## `reqwest` (RSS fetch)
+
+- **`default-features = false` also disables compression.** Without the `gzip` /
+  `brotli` features reqwest neither sends `Accept-Encoding` nor decodes
+  `Content-Encoding` (its internal `Decompression` layer is built with
+  `.no_gzip().no_br()`), so a compression-only feed is unreachable. aihot.news
+  answers HTTP 406 `{"code":"compression_required"}` — a browser UA changes
+  nothing, because it is content negotiation, not anti-bot
+  ([F008](../docs/adr/F008-rss-module.md) amendment 2026-12-03).
+- The two features pull `async-compression` / `brotli` transitively through the
+  `tower-http` already required by reqwest; enabling them adds **no** direct
+  dependency.
+- `resp.text()` on a non-2xx response still returns the (now decompressed) body —
+  use it to surface the server's problem document instead of a bare status code.
+
 ## `Notion` (removed)
 
 The Notion API client dependency was removed in v0.13.0

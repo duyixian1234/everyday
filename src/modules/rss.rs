@@ -746,11 +746,26 @@ fn filter_feeds(feeds: &[RssFeed], opts: &RssDigestOptions) -> Result<Vec<RssFee
 
 // ============ Network fetch ============
 
-/// Build a reqwest client with timeout and UA (rustls-tls, reusing the ring provider installed by main.rs).
-fn build_client() -> Result<reqwest::Client> {
+/// Configured client builder: timeout, UA, and response decompression
+/// (rustls-tls, reusing the ring provider installed by main.rs).
+///
+/// `gzip`/`brotli` are protocol requirements, not tuning: some feeds refuse
+/// uncompressed requests outright (aihot.news answers HTTP 406 with
+/// `"code":"compression_required"` when `Accept-Encoding` carries neither
+/// `gzip` nor `br`) [F008](../../docs/adr/F008-rss-module.md). The matching
+/// reqwest features are enabled in Cargo.toml — without them reqwest neither
+/// advertises nor decodes compression, and `.gzip()`/`.brotli()` do not exist.
+fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent(format!("everyday/{}", env!("CARGO_PKG_VERSION")))
+        .gzip(true)
+        .brotli(true)
+}
+
+/// Build the feed-fetch client (system proxy honored — production path).
+fn build_client() -> Result<reqwest::Client> {
+    client_builder()
         .build()
         .map_err(|e| AgentError::Network(format!("build http client: {e}")))
 }
@@ -759,11 +774,21 @@ fn build_client() -> Result<reqwest::Client> {
 async fn fetch_one(client: &reqwest::Client, feed: &RssFeed) -> FetchedFeed {
     match client.get(&feed.url).send().await {
         Ok(resp) => {
-            if !resp.status().is_success() {
+            let status = resp.status();
+            if !status.is_success() {
+                // Keep a bounded slice of the error body: feeds that reject a
+                // request state *why* there (RFC 9457 problem documents, e.g.
+                // aihot's `"code":"compression_required"`), and the header
+                // line alone leaves the user with no remedy.
+                let detail = resp
+                    .text()
+                    .await
+                    .map(|body| error_body_hint(&body))
+                    .unwrap_or_default();
                 return FetchedFeed {
                     name: feed.name.clone(),
                     feed: None,
-                    error: Some(format!("HTTP {}", resp.status())),
+                    error: Some(format!("HTTP {status}{detail}")),
                 };
             }
             let bytes = match resp.bytes().await {
@@ -794,6 +819,22 @@ async fn fetch_one(client: &reqwest::Client, feed: &RssFeed) -> FetchedFeed {
             feed: None,
             error: Some(e.to_string()),
         },
+    }
+}
+
+/// Compact one-line hint extracted from an HTTP error body, prefixed with
+/// `": "`; empty when the body carries nothing usable.
+///
+/// Servers that refuse a feed usually say why in a JSON/XML error document, so
+/// the digest/fetch failure line carries the remedy instead of a bare status
+/// (`HTTP 406 Not Acceptable: ... compression_required ...`) [F008].
+fn error_body_hint(body: &str) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = crate::util::strings::truncate_chars(collapsed.trim(), 200).trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
     }
 }
 
@@ -1371,6 +1412,170 @@ mod tests {
     <link rel="self" href="http://example.com/2"/>
   </entry>
 </feed>"#;
+
+    /// `SAMPLE_RSS` gzipped (mtime 0, so the bytes are fixed) — the payload a
+    /// compression-only feed serves once `Accept-Encoding` is satisfied.
+    const GZIPPED_SAMPLE_RSS: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x75, 0x91, 0xcb, 0x6e, 0x83,
+        0x30, 0x10, 0x00, 0xef, 0xf9, 0x8a, 0x95, 0xef, 0xb0, 0x86, 0x3e, 0x83, 0x8c, 0xa3, 0xf6,
+        0x50, 0xf5, 0xde, 0x48, 0x95, 0x7a, 0x23, 0xb0, 0x04, 0x54, 0x3f, 0x90, 0x6d, 0x0a, 0xf9,
+        0xfb, 0x8a, 0x40, 0x68, 0x55, 0x35, 0xb7, 0xb5, 0x67, 0x24, 0x7b, 0x6c, 0xb1, 0x1b, 0xb5,
+        0x82, 0x2f, 0x72, 0xbe, 0xb5, 0x26, 0x67, 0x49, 0xcc, 0x19, 0x90, 0x29, 0x6d, 0xd5, 0x9a,
+        0x63, 0xce, 0xfa, 0x50, 0x47, 0x8f, 0x6c, 0x27, 0x37, 0xa2, 0x26, 0xaa, 0x60, 0xd4, 0xca,
+        0xf8, 0x9c, 0x35, 0x21, 0x74, 0x19, 0xe2, 0x30, 0x0c, 0xf1, 0x70, 0x13, 0x5b, 0x77, 0xc4,
+        0x94, 0xf3, 0x3b, 0x7c, 0x0a, 0x56, 0x33, 0xb9, 0x01, 0x10, 0xa1, 0x0d, 0x8a, 0xe4, 0x9e,
+        0x7c, 0x80, 0x17, 0xa2, 0x4a, 0xe0, 0xbc, 0x31, 0x21, 0x32, 0xc1, 0x9d, 0xa6, 0x69, 0xd5,
+        0x5e, 0x49, 0x29, 0x0b, 0xef, 0xd6, 0xa9, 0xdf, 0x22, 0x80, 0xf0, 0xbd, 0xd6, 0x85, 0x3b,
+        0xc9, 0x02, 0x7c, 0x63, 0x5d, 0x80, 0x65, 0x2d, 0xf0, 0x02, 0x66, 0x4d, 0xb5, 0xe6, 0x13,
+        0x1a, 0x47, 0xf5, 0x7a, 0x31, 0x1a, 0x0b, 0xdd, 0x29, 0x8a, 0x4b, 0xab, 0x31, 0x61, 0xb8,
+        0x78, 0x5d, 0x7f, 0x50, 0xad, 0x6f, 0xa8, 0x92, 0x29, 0x4f, 0xef, 0x23, 0xfe, 0x10, 0xf1,
+        0xed, 0x3e, 0xb9, 0xcd, 0x38, 0xcf, 0x38, 0xff, 0x10, 0xf8, 0xc3, 0x67, 0xbf, 0xef, 0xaa,
+        0x22, 0x5c, 0xb5, 0x2f, 0x74, 0x76, 0x8b, 0x3e, 0x34, 0xd6, 0x49, 0x61, 0x0a, 0x4d, 0xf2,
+        0xd9, 0x1e, 0x04, 0x9e, 0x27, 0x81, 0x0b, 0x98, 0xca, 0x71, 0x4d, 0xff, 0xe7, 0x11, 0xde,
+        0xa8, 0xb4, 0xe6, 0x4f, 0xff, 0x39, 0xcc, 0x91, 0xca, 0x99, 0x27, 0x55, 0xb3, 0xeb, 0x8d,
+        0xe9, 0xdc, 0xb8, 0x9e, 0x20, 0x70, 0xfa, 0x2d, 0xf9, 0x0d, 0x35, 0x80, 0x43, 0xd1, 0xdb,
+        0x01, 0x00, 0x00,
+    ];
+
+    /// Loopback HTTP/1.1 server mirroring a compression-only feed (aihot.news):
+    /// answers 406 with a `compression_required` problem body unless the
+    /// request advertises `gzip` or `br`, otherwise serves `body_gz` with
+    /// `Content-Encoding: gzip`. Resolves to the request head it observed, so a
+    /// test can assert on the wire format itself, not just the outcome.
+    async fn compression_only_server(
+        body_gz: &'static [u8],
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Unit tests bypass main(), which installs the process-wide crypto
+        // provider; reqwest's rustls connector panics without it.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/feed.xml", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            let accepts_compression = head
+                .to_ascii_lowercase()
+                .lines()
+                .filter_map(|l| l.strip_prefix("accept-encoding:"))
+                .any(|v| v.contains("gzip") || v.contains("br"));
+            let resp = if accepts_compression {
+                let mut r = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/atom+xml\r\n\
+                     content-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body_gz.len()
+                )
+                .into_bytes();
+                r.extend_from_slice(body_gz);
+                r
+            } else {
+                let body = r#"{"status":406,"code":"compression_required"}"#;
+                format!(
+                    "HTTP/1.1 406 Not Acceptable\r\ncontent-type: application/problem+json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            };
+            sock.write_all(&resp).await.unwrap();
+            sock.flush().await.unwrap();
+            head
+        });
+        (url, handle)
+    }
+
+    /// Regression test for the aihot HTTP 406 `compression_required` bug: the
+    /// fetch client must advertise an encoding and decode the compressed body.
+    #[tokio::test]
+    async fn fetch_one_advertises_compression_and_decodes_gzipped_feed() {
+        let (url, server) = compression_only_server(GZIPPED_SAMPLE_RSS).await;
+        // `no_proxy()` only keeps an ambient HTTP(S)_PROXY from intercepting
+        // loopback; gzip/brotli/UA come from the production builder.
+        let client = client_builder().no_proxy().build().unwrap();
+        let feed = RssFeed {
+            name: "aihot".into(),
+            url,
+            category: None,
+        };
+        let res = fetch_one(&client, &feed).await;
+        let head = server.await.unwrap();
+
+        assert!(
+            head.to_ascii_lowercase().contains("accept-encoding:"),
+            "request carried no Accept-Encoding header: {head}"
+        );
+        let parsed = res
+            .feed
+            .expect("compressed feed must parse once decompressed");
+        assert_eq!(
+            parsed.title.map(|t| t.content).as_deref(),
+            Some("Test Feed")
+        );
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(
+            parsed.entries[0].title.as_ref().map(|t| t.content.as_str()),
+            Some("Hello World")
+        );
+    }
+
+    /// The pre-fix behavior, pinned: with decompression disabled the client does
+    /// not advertise an encoding, and the server answers the same 406 aihot
+    /// does. Guards the mapping from "no Accept-Encoding" to the user-visible
+    /// error, so a future refactor cannot make the fix silently vacuous.
+    #[tokio::test]
+    async fn fetch_one_surfaces_http_406_without_compression() {
+        let (url, server) = compression_only_server(GZIPPED_SAMPLE_RSS).await;
+        let client = client_builder()
+            .gzip(false)
+            .brotli(false)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let feed = RssFeed {
+            name: "aihot".into(),
+            url,
+            category: None,
+        };
+        let res = fetch_one(&client, &feed).await;
+        let head = server.await.unwrap();
+
+        assert!(!head.to_ascii_lowercase().contains("accept-encoding:"));
+        assert!(res.feed.is_none());
+        assert_eq!(
+            res.error.as_deref(),
+            Some(r#"HTTP 406 Not Acceptable: {"status":406,"code":"compression_required"}"#)
+        );
+    }
+
+    #[test]
+    fn error_body_hint_collapses_and_bounds() {
+        // JSON problem document -> one line after the status.
+        assert_eq!(
+            error_body_hint("{\n  \"code\": \"compression_required\"\n}\n"),
+            r#": { "code": "compression_required" }"#
+        );
+        // Empty / whitespace-only bodies add nothing.
+        assert_eq!(error_body_hint(""), "");
+        assert_eq!(error_body_hint("  \n\t "), "");
+        // Bounded: a multi-megabyte HTML error page cannot flood the digest line.
+        let long = "x".repeat(5_000);
+        let hint = error_body_hint(&long);
+        assert_eq!(hint.chars().count(), 202, "': ' + 200 chars");
+    }
 
     #[test]
     fn append_and_remove_feed_on_value() {

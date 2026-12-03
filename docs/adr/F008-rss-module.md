@@ -105,3 +105,55 @@ everyday rss fetch    <feed_url>     # raw fetch + parse, no subscription state
 - digest 成为"聚合阅读视图"（宽 + 深），fetch 保持"单源抓取/调试"（窄 + 精简），区分度由一维变二维。
 - JSON rows 加 summary 字段 = 非破坏性（加字段）；新增 fetch 位置参数 = 非破坏性（旧命令原样可用）→ patch 版本 v0.17.6。
 - 文档同步面：README×2、docs/commands×2、skill COMMANDS.md、module_arg_spec 帮助文本。
+
+## Amendment (2026-12-03) — 抓取必须协商压缩（`Accept-Encoding: gzip|br`）
+
+**Status:** Accepted (amended)
+**Version:** v0.20.2 (non-breaking)
+
+### Context
+
+`everyday rss fetch --name aihot` 返回 `HTTP 406`。响应体是 RFC 9457 problem 文档：
+
+```json
+{"type":"/problems/compression-required","title":"Compression required","status":406,
+ "detail":"AIHOT 的接口和 RSS 只发压缩后的内容：请求头加上 Accept-Encoding: gzip 或 br ...",
+ "code":"compression_required"}
+```
+
+实测：不带 `Accept-Encoding` → 406；带 `gzip` / `br` / `deflate` / `zstd` → 200。
+换浏览器 UA 无效——**这是内容协商，不是反爬**。根因在依赖侧：`reqwest`
+`default-features = false` 且只开了 `json` / `rustls-no-provider` / `webpki-roots`，
+`gzip` / `brotli` 特性未启用，于是 reqwest 既不发 `Accept-Encoding`，也不会解压响应
+（`Decompression::new(...).no_gzip().no_br()` 全关）。
+
+### Decision
+
+1. **`reqwest` 常开 `gzip` + `brotli` 特性**（`Cargo.toml`）。它们不是性能调优，而是
+   互操作前提：只有压缩内容的 feed 否则不可达。`deflate` / `zstd` 不开——服务端
+   406 文案只承诺 `gzip` / `br`，多开一个解码器只是多一份面。
+2. **`build_client` 显式 `.gzip(true).brotli(true)`**，与特性开关双保险：注释里写死
+   "这是协议要求"，避免未来有人按"默认已开"删掉调用；也让客户端构造集中在一处
+   （`client_builder()`，测试复用）。
+3. **非 2xx 的响应体进入错误行**（截断 200 字符、折叠空白）。原先只有 `HTTP 406
+   Not Acceptable`，用户无从得知"要加 `Accept-Encoding`"；现在错误行自带
+   `code: compression_required` 级别的线索。上限保证一个几 MB 的 HTML 错误页不会
+   淹没 digest。
+
+### Alternatives rejected
+
+- **手动写 `Accept-Encoding` 头 + 自己解压**：要引 `flate2` / `brotli` 直接依赖并
+  重新实现流式解码——reqwest 的 `tower-http` 解压层已经做完这件事，只差特性开关。
+- **只加 `gzip`**：406 文案两个都可，但 `br` 压缩率更好且现代 CDN 默认；两者同属
+  一个依赖（`async-compression` 的 `brotli` / `gzip` 特性），没有额外成本。
+- **换 UA / 加 Referer**：实测无效（见 Context），且是在给内容协商问题打反爬补丁。
+
+### Consequences
+
+- 依赖图新增 `brotli` / `flate2` / `async-compression`（均已是 `tower-http` 的传递
+  依赖，只是从"未启用"变为"启用"），无新增直接依赖。
+- 所有 RSS 路径（`digest`、`fetch --name`、`fetch <url>`、timeline 拉取、daemon）
+  一次修好——它们共用 `build_client()`。
+- 回归测试用本地 TCP 假服务端：一个测试断言请求确实带 `Accept-Encoding` 且 gzip
+  响应被解压；另一个把 `gzip(false).brotli(false)` 钉死，证明关掉解压就会复现
+  406——修复不会悄悄失效。

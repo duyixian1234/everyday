@@ -38,7 +38,19 @@ keyring = "4"
 # pulls in aws-lc-rs as the crypto provider. main.rs installs the *ring*
 # provider process-wide, so we take `rustls-no-provider` (no forced backend)
 # plus `webpki-roots` to match the root store the rest of the TLS stack uses.
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "webpki-roots"] }
+# `gzip`/`brotli` are not optional: compression-only feeds (aihot.news answers
+# HTTP 406 `compression_required` without an `Accept-Encoding: gzip|br`
+# request header) are unreachable otherwise — without the features reqwest
+# neither advertises nor decodes compression [F008 amendment]. The features
+# gate a `tower-http` decompression layer; no direct compression crate is
+# added to our own dependency list.
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls-no-provider",
+    "webpki-roots",
+    "gzip",
+    "brotli",
+] }
 
 # 邮件
 async-imap = "0.11"
