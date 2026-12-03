@@ -1,3 +1,9 @@
+## [0.20.2] - 2026-12-03
+
+### 🐛 Bug Fixes
+
+- *(rss)* Negotiate compression so compression-only feeds fetch
+
 ## [0.20.1] - 2026-09-18
 
 ### 🐛 Bug Fixes
