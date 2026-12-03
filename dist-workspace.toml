@@ -19,3 +19,13 @@ hosting = "github"
 # Sigstore provenance for every artifact (public repo -> Rekor public ledger).
 # Verify with: gh attestation verify <artifact> --repo duyixian1234/everyday
 github-attestations = true
+
+# Runner overrides. cargo-dist 0.32 still defaults the Apple-silicon leg to
+# `macos-14`, which GitHub retired on 2026-11-02: the job is cancelled before
+# its first step ("The configuration 'macos-14-arm64-us-default' is not
+# supported"), and because the release matrix fails fast the whole pipeline is
+# aborted — no GitHub Release, no installers. `macos-15` is the supported
+# arm64 image. Regenerate the workflow with `dist generate` after editing.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
+
