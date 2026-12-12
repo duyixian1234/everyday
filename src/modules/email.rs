@@ -1801,25 +1801,29 @@ pub struct MailTimelineEntry {
     pub subject: String,
 }
 
-/// Incremental Timeline fetch: IMAP SEARCH SINCE <from_date>, across all folders,
-/// returning the mails received within the window.
+/// Incremental Timeline fetch: IMAP `SEARCH SINCE <from_date>`, across all
+/// folders, returning the mails received within `[from, to]`.
 ///
-/// IMAP SEARCH SINCE only supports dates (no time), so the client filters by the
-/// exact timestamp. The password is read from the OS keyring via the
-/// consolidated `auth` module.
+/// IMAP `SINCE` is date-granular only, so the server returns everything from
+/// midnight of `from`'s day onwards. The window's **end** is therefore enforced
+/// here, client-side: without it the function's contract ("the window") was a
+/// lie, and a re-sync could write events past the upper bound the orchestrator
+/// asked for. Entries whose Date header cannot be parsed are kept — they are
+/// filtered (and reported) by the provider, which is where the timeline
+/// vocabulary lives.
+///
+/// The password is read from the OS keyring via the consolidated `auth` module.
 pub async fn fetch_for_timeline(
     config: &Config,
     account: &MailAccount,
     from: chrono::DateTime<chrono::Utc>,
-    _to: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<MailTimelineEntry>> {
     let password = crate::modules::auth::get_credential(config, "mail", &account.name)?;
     let mut session = imap_connect(account, &password).await?;
     let folders = list_all_folders(&mut session).await?;
 
-    let from_date = chrono::DateTime::parse_from_rfc3339(&from.to_rfc3339())
-        .map(|dt| dt.date_naive())
-        .unwrap_or_else(|_| chrono::Utc::now().date_naive());
+    let from_date = from.date_naive();
 
     let mut all_entries: Vec<MailTimelineEntry> = Vec::new();
 
@@ -1835,10 +1839,33 @@ pub async fn fetch_for_timeline(
         };
         let display_folder = decode_imap_utf7(folder);
         let entries = fetch_timeline_summaries(&mut session, uids, &display_folder).await?;
-        all_entries.extend(entries);
+        all_entries.extend(within_window(entries, from, to));
     }
     session.logout().await.ok();
     Ok(all_entries)
+}
+
+/// Keep only entries whose Date header falls inside `[from, to]`.
+///
+/// The server's `SINCE` is date-granular, so it over-fetches at both ends; this
+/// is what makes the function's window contract true. An entry whose date cannot
+/// be parsed is **kept**, because deciding what to do with unusable timestamps is
+/// the timeline provider's job (it skips and reports them), not this layer's.
+fn within_window(
+    entries: Vec<MailTimelineEntry>,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+) -> Vec<MailTimelineEntry> {
+    entries
+        .into_iter()
+        .filter(|e| match parse_mail_date(&e.date) {
+            Some(ts) => {
+                let ts = ts.with_timezone(&chrono::Utc);
+                ts >= from && ts <= to
+            }
+            None => true,
+        })
+        .collect()
 }
 
 /// Batch-fetch summaries by UID (for Timeline use), taking only envelope fields.
@@ -2386,6 +2413,76 @@ mod tests {
         let earlier = parse_mail_date("Wed, 01 Jul 2026 00:55:26 -0700").unwrap();
         let later = parse_mail_date("Wed, 08 Jul 2026 08:29:31 +0000").unwrap();
         assert!(later > earlier);
+    }
+
+    // ---- timeline window filtering ----
+    //
+    // IMAP `SINCE` is date-granular, so the server returns a superset. These
+    // pin the client-side trim that makes `fetch_for_timeline`'s window honest.
+
+    fn entry(uid: u32, date: &str) -> MailTimelineEntry {
+        MailTimelineEntry {
+            uid,
+            folder: "INBOX".into(),
+            date: date.into(),
+            from: "a@example.com".into(),
+            subject: format!("m{uid}"),
+        }
+    }
+
+    #[test]
+    fn window_keeps_only_entries_inside_the_bounds() {
+        let from = chrono::DateTime::parse_from_rfc3339("2026-07-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let to = chrono::DateTime::parse_from_rfc3339("2026-07-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let entries = vec![
+            entry(1, "Tue, 07 Jul 2026 23:59:59 +0000"), // just before
+            entry(2, "Wed, 08 Jul 2026 00:00:00 +0000"), // lower bound, inclusive
+            entry(3, "Wed, 08 Jul 2026 12:00:00 +0000"), // inside
+            entry(4, "Thu, 09 Jul 2026 00:00:00 +0000"), // upper bound, inclusive
+            entry(5, "Thu, 09 Jul 2026 00:00:01 +0000"), // just after
+        ];
+        let kept: Vec<u32> = within_window(entries, from, to)
+            .iter()
+            .map(|e| e.uid)
+            .collect();
+        assert_eq!(kept, vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn window_compares_instants_across_offsets() {
+        // 2026-07-08T07:00+08:00 is 2026-07-07T23:00Z — before the window even
+        // though its wall-clock date looks like the 8th.
+        let from = chrono::DateTime::parse_from_rfc3339("2026-07-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let to = chrono::DateTime::parse_from_rfc3339("2026-07-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let entries = vec![entry(1, "Wed, 08 Jul 2026 07:00:00 +0800")];
+        assert!(
+            within_window(entries, from, to).is_empty(),
+            "offsets must be normalised before comparing"
+        );
+    }
+
+    #[test]
+    fn window_keeps_unparseable_dates_for_the_provider_to_judge() {
+        let from = chrono::DateTime::parse_from_rfc3339("2026-07-08T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let to = chrono::DateTime::parse_from_rfc3339("2026-07-09T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let kept = within_window(vec![entry(9, "not a date")], from, to);
+        assert_eq!(
+            kept.len(),
+            1,
+            "the provider skips and reports, not this layer"
+        );
     }
 
     #[test]

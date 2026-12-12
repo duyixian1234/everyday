@@ -53,15 +53,17 @@ impl TimelineProvider for MailProvider {
             email::fetch_for_timeline(&self.config, &self.account, window.from, window.to).await?;
         let events: Vec<TimelineEvent> = entries
             .iter()
-            .map(|e| {
-                let timestamp = parse_mail_date(&e.date).unwrap_or_else(Utc::now);
+            .filter_map(|e| {
+                // No date, no event: a mail with an unparseable Date header is
+                // skipped rather than stamped with the current time.
+                let timestamp = resolve_ts("mail", "date", &e.date, parse_mail_date)?;
                 let ref_id = format!("{}:{}", self.account.name, e.uid);
                 let summary = format!("From: {}\nFolder: {}", e.from, e.folder);
                 let metadata = json!({
                     "from": e.from,
                     "folder": e.folder,
                 });
-                TimelineEvent::new(
+                Some(TimelineEvent::new(
                     "mail",
                     Some(&self.account.name),
                     "received",
@@ -70,7 +72,7 @@ impl TimelineProvider for MailProvider {
                     &summary,
                     &ref_id,
                     metadata,
-                )
+                ))
             })
             .collect();
         Ok((events, SyncMode::Append))
@@ -84,6 +86,42 @@ fn parse_mail_date(s: &str) -> Option<DateTime<Utc>> {
         .ok()
         .or_else(|| chrono::DateTime::parse_from_rfc2822(s).ok())
         .map(|dt| dt.with_timezone(&Utc))
+}
+
+// ============ Timestamp resolution ============
+
+/// Resolve a provider-supplied timestamp string, or record why it could not be
+/// resolved.
+///
+/// Every adapter used to end a parse with `.unwrap_or_else(Utc::now)`, which
+/// turns an unparseable date into "this happened just now". That is not a
+/// fallback, it is wrong information: it silently reorders the timeline and
+/// makes a malformed source indistinguishable from a burst of fresh activity.
+///
+/// A source that cannot state when something happened should not be given a
+/// timestamp on its behalf. The event is dropped and the drop is logged, once
+/// per occurrence at `debug` (a broken feed would otherwise flood `warn` every
+/// cycle) — the same "degrade visibly, never invent" rule the local providers
+/// follow ([L001](../../../docs/adr/L001-append-only-event-log.md),
+/// [L009](../../../docs/adr/L009-best-effort-sync.md)).
+fn resolve_ts(
+    source: &str,
+    what: &str,
+    raw: &str,
+    parse: fn(&str) -> Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let parsed = parse(raw);
+    if parsed.is_none() {
+        tracing::debug!(
+            target: "everyday",
+            source,
+            field = what,
+            value = raw,
+            "timeline: unparseable timestamp; skipping the event rather than \
+             stamping it with the current time",
+        );
+    }
+    parsed
 }
 
 // ============ Calendar ============
@@ -265,7 +303,13 @@ impl TimelineProvider for TodoProvider {
         let entries = todo_local::fetch_for_timeline(&self.account, window.from, window.to).await?;
         let mut events = Vec::new();
         for e in &entries {
-            let created_ts = parse_rfc3339(&e.created_at).unwrap_or_else(Utc::now);
+            // `created_at` is the baseline the status-change comparison below
+            // depends on, so an unparseable one skips the whole row rather than
+            // emitting a `created` event with an invented time.
+            let Some(created_ts) = resolve_ts("todo", "created_at", &e.created_at, parse_rfc3339)
+            else {
+                continue;
+            };
             // created event
             events.push(TimelineEvent::new(
                 "todo",
@@ -317,7 +361,10 @@ impl TimelineProvider for TodoProvider {
         let deletions =
             todo_local::fetch_deletions_for_timeline(&self.account, window.from, window.to).await?;
         for d in &deletions {
-            let deleted_ts = parse_rfc3339(&d.deleted_at).unwrap_or_else(Utc::now);
+            let Some(deleted_ts) = resolve_ts("todo", "deleted_at", &d.deleted_at, parse_rfc3339)
+            else {
+                continue;
+            };
             events.push(TimelineEvent::new(
                 "todo",
                 Some(&self.account.name),
@@ -359,7 +406,10 @@ impl TimelineProvider for NoteProvider {
         let entries = note_local::fetch_for_timeline(&self.account, window.from, window.to).await?;
         let mut events = Vec::new();
         for e in &entries {
-            let created_ts = parse_rfc3339(&e.created_at).unwrap_or_else(Utc::now);
+            let Some(created_ts) = resolve_ts("note", "created_at", &e.created_at, parse_rfc3339)
+            else {
+                continue;
+            };
             events.push(TimelineEvent::new(
                 "note",
                 Some(&self.account.name),
