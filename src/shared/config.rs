@@ -570,6 +570,24 @@ impl ConfigEditor {
         self.edit(|doc| remove_task_from(doc, name))
     }
 
+    /// Insert a `[[rss.feeds]]` entry. Errors if a feed with that name exists.
+    ///
+    /// The RSS module used to own a private `toml::Value` read/write pair, which
+    /// re-serialised the whole file and dropped hand-written comments — the very
+    /// divergence [R022](../../docs/adr/R022-config-editor.md) closed for
+    /// `config set` and `task add`. Follow/unfollow route through here so the
+    /// "one writer, comments preserved, atomic" guarantee holds for every
+    /// command that mutates `config.toml`.
+    pub fn insert_feed(&self, feed: &RssFeed) -> Result<()> {
+        self.edit(|doc| insert_feed_into(doc, feed).map(|_| true))?;
+        Ok(())
+    }
+
+    /// Remove a `[[rss.feeds]]` entry by name. Returns whether it existed.
+    pub fn remove_feed(&self, name: &str) -> Result<bool> {
+        self.edit(|doc| remove_feed_from(doc, name))
+    }
+
     /// Load the document, run `f`, and persist atomically if the closure
     /// reported a change.
     fn edit(&self, f: impl FnOnce(&mut DocumentMut) -> Result<bool>) -> Result<bool> {
@@ -789,6 +807,94 @@ fn remove_task_from(doc: &mut DocumentMut, name: &str) -> Result<bool> {
         return Ok(false);
     };
     Ok(tasks.remove(name).is_some())
+}
+
+// ── typed rss feed insert / remove (toml_edit) ─────────────────────────
+
+/// Get `rss.feeds` as an array of tables, creating `[rss]` / `[[rss.feeds]]`
+/// as needed. `config.example.toml` uses the array-of-tables form, and that is
+/// what `toml_edit` produces for `[[rss.feeds]]`; an inline array written by
+/// hand is normalised to the same form rather than rejected.
+fn feeds_array_mut(doc: &mut DocumentMut) -> Result<&mut toml_edit::ArrayOfTables> {
+    if !doc.as_table().contains_key("rss") {
+        doc["rss"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let rss = doc["rss"]
+        .as_table_mut()
+        .ok_or_else(|| AgentError::Config("`rss` must be a TOML table".into()))?;
+    // `[[rss.feeds]]` parses to an ArrayOfTables; an inline `feeds = [...]`
+    // parses to a Value::Array. Convert the latter so both shapes share one path.
+    if let Some(toml_edit::Item::Value(toml_edit::Value::Array(arr))) = rss.get("feeds") {
+        let mut aot = toml_edit::ArrayOfTables::new();
+        for v in arr.iter() {
+            let toml_edit::Value::InlineTable(inline) = v else {
+                return Err(AgentError::Config(
+                    "`rss.feeds` entries must be tables".into(),
+                ));
+            };
+            let mut table = toml_edit::Table::new();
+            for (k, v) in inline.iter() {
+                table[k] = toml_edit::value(v.clone());
+            }
+            aot.push(table);
+        }
+        rss["feeds"] = toml_edit::Item::ArrayOfTables(aot);
+    }
+    if !rss.contains_key("feeds") {
+        rss["feeds"] = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
+    }
+    rss.get_mut("feeds")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .ok_or_else(|| AgentError::Config("`rss.feeds` must be an array of tables".into()))
+}
+
+/// Insert a `[[rss.feeds]]` entry. Errors on a duplicate name.
+fn insert_feed_into(doc: &mut DocumentMut, feed: &RssFeed) -> Result<bool> {
+    let feeds = feeds_array_mut(doc)?;
+    let duplicate = feeds
+        .iter()
+        .any(|t| t.get("name").and_then(|n| n.as_str()) == Some(feed.name.as_str()));
+    if duplicate {
+        return Err(AgentError::InvalidArgument(format!(
+            "feed '{}' already exists",
+            feed.name
+        )));
+    }
+    let mut table = toml_edit::Table::new();
+    table["name"] = toml_edit::value(&feed.name);
+    table["url"] = toml_edit::value(&feed.url);
+    if let Some(category) = feed.category.as_deref() {
+        table["category"] = toml_edit::value(category);
+    }
+    feeds.push(table);
+    Ok(true)
+}
+
+/// Remove the `[[rss.feeds]]` entry with that name. Returns whether it existed.
+fn remove_feed_from(doc: &mut DocumentMut, name: &str) -> Result<bool> {
+    let Some(rss) = doc.get_mut("rss").and_then(toml_edit::Item::as_table_mut) else {
+        return Ok(false);
+    };
+    let Some(feeds) = rss
+        .get_mut("feeds")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+    else {
+        return Ok(false);
+    };
+    let before = feeds.len();
+    // `ArrayOfTables` has no `retain`; rebuild in place, preserving order and
+    // the surviving tables' formatting.
+    let kept: Vec<toml_edit::Table> = feeds
+        .iter()
+        .filter(|t| t.get("name").and_then(|n| n.as_str()) != Some(name))
+        .cloned()
+        .collect();
+    let removed = kept.len() < before;
+    *feeds = toml_edit::ArrayOfTables::new();
+    for t in kept {
+        feeds.push(t);
+    }
+    Ok(removed)
 }
 
 // ---- Module config subsets (P2b, [F012](../../docs/adr/F012-architecture-deepening-phase.md)) ----
@@ -2010,6 +2116,94 @@ schedule = "*/5 * * * *"
         let editor = ConfigEditor::open_path(path.clone());
         assert!(!editor.remove_task("nope").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# keep\n");
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn helper_feed(name: &str) -> RssFeed {
+        RssFeed {
+            name: name.into(),
+            url: "https://hnrss.org/frontpage".into(),
+            category: Some("tech".into()),
+        }
+    }
+
+    /// `rss follow` / `unfollow` used to re-serialise the file through
+    /// `toml::to_string_pretty`, dropping hand-written comments and skipping the
+    /// atomic write. They now share the editor, so the same guarantee R022 gave
+    /// `config set` and `task add` covers them too.
+    #[test]
+    fn rss_feed_insert_and_remove_preserve_comments_and_other_sections() {
+        let path = editor_path("rss-feeds");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "# top comment\n[daemon]\nenabled = true # inline\n").unwrap();
+        let editor = ConfigEditor::open_path(path.clone());
+
+        editor.insert_feed(&helper_feed("hn")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"), "{text}");
+        assert!(text.contains("enabled = true # inline"), "{text}");
+        assert!(text.contains("[[rss.feeds]]"), "{text}");
+        assert!(text.contains("name = \"hn\""), "{text}");
+        // A duplicate name is rejected (same rule the module used to apply).
+        assert!(editor.insert_feed(&helper_feed("hn")).is_err());
+
+        // Unrelated sections survive both mutations.
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert!(cfg.daemon.enabled);
+        assert_eq!(cfg.rss.feeds.len(), 1);
+        assert_eq!(cfg.rss.feeds[0].name, "hn");
+        assert_eq!(cfg.rss.feeds[0].category.as_deref(), Some("tech"));
+
+        assert!(editor.remove_feed("hn").unwrap());
+        assert!(!editor.remove_feed("hn").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# top comment"), "{text}");
+        assert!(!text.contains("name = \"hn\""), "{text}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rss_feed_insert_keeps_existing_feeds_in_order() {
+        let path = editor_path("rss-order");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[[rss.feeds]]\nname = \"first\"\nurl = \"https://a.example\"\n",
+        )
+        .unwrap();
+        let editor = ConfigEditor::open_path(path.clone());
+        editor.insert_feed(&helper_feed("second")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.rss.feeds.len(), 2);
+        assert_eq!(cfg.rss.feeds[0].name, "first");
+        assert_eq!(cfg.rss.feeds[1].name, "second");
+        // Removing the first keeps the second intact.
+        assert!(editor.remove_feed("first").unwrap());
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.rss.feeds.len(), 1);
+        assert_eq!(cfg.rss.feeds[0].name, "second");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A hand-written inline `feeds = [...]` array is normalised to the
+    /// array-of-tables form rather than rejected, so a config written either way
+    /// can be edited.
+    #[test]
+    fn rss_feed_insert_normalises_inline_array() {
+        let path = editor_path("rss-inline");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "[rss]\nfeeds = [{ name = \"inline\", url = \"https://b.example\" }]\n",
+        )
+        .unwrap();
+        let editor = ConfigEditor::open_path(path.clone());
+        editor.insert_feed(&helper_feed("added")).unwrap();
+        let cfg: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(cfg.rss.feeds.len(), 2);
+        assert_eq!(cfg.rss.feeds[0].name, "inline");
+        assert_eq!(cfg.rss.feeds[1].name, "added");
         let _ = std::fs::remove_file(path);
     }
 }

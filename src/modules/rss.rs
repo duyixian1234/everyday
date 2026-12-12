@@ -496,9 +496,9 @@ impl RssBackend for RealRssBackend {
             category: category.map(|s| s.to_string()),
         };
 
-        let mut root = load_config_value()?;
-        append_feed(&mut root, &feed)?;
-        save_config_value(&root)?;
+        // Duplicate detection and the write both live in the editor, so the
+        // "already exists" check and the mutation cannot disagree.
+        crate::config::ConfigEditor::open()?.insert_feed(&feed)?;
         Ok(RssFollowReceipt {
             name: feed.name,
             url: feed.url,
@@ -510,14 +510,11 @@ impl RssBackend for RealRssBackend {
     }
 
     async fn unfollow(&self, name: &str) -> Result<RssUnfollowReceipt> {
-        let mut root = load_config_value()?;
-        let removed = remove_feed(&mut root, name)?;
-        if !removed {
+        if !crate::config::ConfigEditor::open()?.remove_feed(name)? {
             return Err(AgentError::InvalidArgument(format!(
                 "feed '{name}' not found"
             )));
         }
-        save_config_value(&root)?;
         Ok(RssUnfollowReceipt {
             name: name.to_string(),
         })
@@ -636,6 +633,10 @@ fn filter_rows_by_since(rows: Vec<RssEntryRow>, since: Option<DateTime<Utc>>) ->
 // ============ Config read/write (localized edit of rss.feeds) ============
 
 /// Read the config file into a toml::Value (empty table if absent/empty).
+///
+/// Read-only: writes go through `crate::config::ConfigEditor`, the single
+/// writer of `config.toml`
+/// ([R022](../../docs/adr/R022-config-editor.md)).
 fn load_config_value() -> Result<toml::Value> {
     let path = Config::config_path()?;
     if !path.exists() {
@@ -646,73 +647,6 @@ fn load_config_value() -> Result<toml::Value> {
         return Ok(toml::Value::Table(toml::value::Table::new()));
     }
     Ok(toml::from_str(&text)?)
-}
-
-/// Write a toml::Value back to the config file (creating the parent dir).
-fn save_config_value(root: &toml::Value) -> Result<()> {
-    let path = Config::config_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let text = toml::to_string_pretty(root)
-        .map_err(|e| AgentError::Config(format!("serialize config: {e}")))?;
-    std::fs::write(&path, text)?;
-    Ok(())
-}
-
-/// Append a feed to `rss.feeds` (creating the table/array if absent).
-/// Error if a feed with the same name already exists, to avoid duplicates.
-fn append_feed(root: &mut toml::Value, feed: &RssFeed) -> Result<()> {
-    let table = root
-        .as_table_mut()
-        .ok_or_else(|| AgentError::Config("config root is not a table".into()))?;
-    let rss = table
-        .entry("rss")
-        .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
-    let rss_table = rss
-        .as_table_mut()
-        .ok_or_else(|| AgentError::Config("rss is not a table".into()))?;
-    let feeds = rss_table
-        .entry("feeds")
-        .or_insert_with(|| toml::Value::Array(Vec::new()));
-    let arr = feeds
-        .as_array_mut()
-        .ok_or_else(|| AgentError::Config("rss.feeds is not an array".into()))?;
-
-    if arr
-        .iter()
-        .any(|f| f.get("name").and_then(|n| n.as_str()) == Some(&feed.name))
-    {
-        return Err(AgentError::InvalidArgument(format!(
-            "feed '{}' already exists",
-            feed.name
-        )));
-    }
-
-    let mut entry = toml::value::Table::new();
-    entry.insert("name".into(), toml::Value::String(feed.name.clone()));
-    entry.insert("url".into(), toml::Value::String(feed.url.clone()));
-    if let Some(cat) = &feed.category {
-        entry.insert("category".into(), toml::Value::String(cat.clone()));
-    }
-    arr.push(toml::Value::Table(entry));
-    Ok(())
-}
-
-/// Remove the feed with the given name from `rss.feeds`; returns whether anything was removed.
-fn remove_feed(root: &mut toml::Value, name: &str) -> Result<bool> {
-    let Some(rss) = root.as_table_mut().and_then(|t| t.get_mut("rss")) else {
-        return Ok(false);
-    };
-    let Some(feeds) = rss.as_table_mut().and_then(|t| t.get_mut("feeds")) else {
-        return Ok(false);
-    };
-    let Some(arr) = feeds.as_array_mut() else {
-        return Ok(false);
-    };
-    let before = arr.len();
-    arr.retain(|f| f.get("name").and_then(|n| n.as_str()) != Some(name));
-    Ok(arr.len() < before)
 }
 
 /// Filter feeds: `--name` and `--category` match exactly (case-sensitive).
@@ -1577,49 +1511,9 @@ mod tests {
         assert_eq!(hint.chars().count(), 202, "': ' + 200 chars");
     }
 
-    #[test]
-    fn append_and_remove_feed_on_value() {
-        let mut root = toml::Value::Table(toml::value::Table::new());
-        // Seed a mail account to verify the localized edit does not corrupt it.
-        // Note: toml::Value indexing does not auto-insert; insert must be used explicitly.
-        root.as_table_mut().unwrap().insert(
-            "mail".into(),
-            toml::from_str("accounts = [{ name = 'work' }]").unwrap(),
-        );
-
-        let feed = RssFeed {
-            name: "hn".into(),
-            url: "https://hnrss.org/frontpage".into(),
-            category: Some("tech".into()),
-        };
-        append_feed(&mut root, &feed).unwrap();
-        // Adding a duplicate should error.
-        assert!(append_feed(&mut root, &feed).is_err());
-
-        // rss.feeds now contains one feed.
-        let arr = root
-            .get("rss")
-            .and_then(|r| r.get("feeds"))
-            .and_then(|f| f.as_array())
-            .unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0].get("name").unwrap().as_str(), Some("hn"));
-        assert_eq!(arr[0].get("category").unwrap().as_str(), Some("tech"));
-
-        // The mail account was not corrupted.
-        assert_eq!(
-            root.get("mail")
-                .and_then(|m| m.get("accounts"))
-                .and_then(|a| a.as_array())
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Remove.
-        assert!(remove_feed(&mut root, "hn").unwrap());
-        assert!(!remove_feed(&mut root, "hn").unwrap()); // a second remove returns false
-    }
+    // Feed-list mutation is covered in `shared::config` tests: `rss follow` /
+    // `unfollow` now go through `ConfigEditor` (R022), so the write path lives
+    // there and its comment-preservation test lives with it.
 
     #[test]
     fn filter_feeds_by_name_and_category() {
