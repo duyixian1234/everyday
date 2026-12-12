@@ -362,7 +362,7 @@ Server 端被删除 / 跨文件夹移动的邮件，本地 envelope 仍留着（
 
 ### Mail search --cached（本地缓存搜索）
 
-`mail search --query Q --cached` 走本地 envelope 缓存而非 IMAP（见 [M006](docs/adr/M006-mail-search-cached.md)）：复用与跨模块 `search` 一致的 `search_envelopes` 语义（subject/from/to，token-OR、大小写不敏感 GLOB）。默认 `mail search` 仍走 IMAP `SEARCH TEXT`（覆盖 body/header 全字段）。`--cached` 沿袭 `mail list` 的 staleness 同步：文件夹 stale > 15 分钟先同步再查本地；输出为类型化记录（uid 数字 / unread 布尔）。
+`mail search --query Q --cached` 走本地 envelope 缓存而非 IMAP（见 [M006](docs/adr/M006-mail-search-cached.md)）：复用与跨模块 `search` 一致的匹配语义（`email_cache::SEARCH_COLUMNS` = subject/from/to，token-OR、大小写不敏感 GLOB，谓词由 [`LocalSearch::where_clause`](docs/adr/S008-searchable-declares-spec.md) 单点提供）。默认 `mail search` 仍走 IMAP `SEARCH TEXT`（覆盖 body/header 全字段）。`--cached` 沿袭 `mail list` 的 staleness 同步：文件夹 stale > 15 分钟先同步再查本地；输出为类型化记录（uid 数字 / unread 布尔）。
 
 ### Search 默认不走缓存
 
