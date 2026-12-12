@@ -438,57 +438,11 @@ fn row_to_cached_envelope(r: &SqliteRow) -> CachedEnvelope {
     }
 }
 
-/// Free-text search across **all** cached envelopes (every account, every
-/// folder).
-///
-/// Matching is case-insensitive GLOB substring on `subject`, `from_addr`, and
-/// `to_addr`. Each token is matched against all three columns (OR within a
-/// token); multiple tokens are OR'd together (multi-word OR, per
-/// [S003](../../docs/adr/S003-query-semantics.md)). Tokens containing GLOB
-/// metacharacters (`* ? [ ]`) are skipped to avoid injection — mirrors
-/// `search::glob_substring`.
-///
-/// This deliberately scans the whole cache rather than going through IMAP
-/// `SEARCH`: the `search` module is best-effort / local-first (see ADR S007),
-/// consistent with `rss` (local cache) and `cal` (full-pull local filter). A
-/// stale or empty cache simply yields fewer / zero hits; the aggregator treats
-/// zero hits as a non-error (exit 0).
-pub async fn search_envelopes(pool: &SqlitePool, tokens: &[&str]) -> Result<Vec<CachedEnvelope>> {
-    // Build per-token OR across the 3 columns. Skip unusable tokens.
-    let mut clauses: Vec<String> = Vec::new();
-    let mut binds: Vec<String> = Vec::new();
-    for tok in tokens {
-        if tok.is_empty() || tok.contains(['*', '?', '[', ']']) {
-            continue;
-        }
-        let pat = format!("*{}*", tok.to_ascii_lowercase());
-        clauses.push(
-            "(lower(subject) GLOB ? OR lower(from_addr) GLOB ? OR lower(to_addr) GLOB ?)"
-                .to_string(),
-        );
-        binds.push(pat.clone());
-        binds.push(pat.clone());
-        binds.push(pat.clone());
-    }
-    if clauses.is_empty() {
-        return Ok(Vec::new());
-    }
-    let sql = format!(
-        "SELECT account, folder, uid, date, from_addr, subject, flags, message_id, size, to_addr, fetched_at \
-         FROM envelopes WHERE {} ORDER BY date DESC",
-        clauses.join(" OR ")
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for b in &binds {
-        query = query.bind(b);
-    }
-    let rows = query.fetch_all(pool).await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        out.push(row_to_cached_envelope(&r));
-    }
-    Ok(dedup_repeated_message_ids(out))
-}
+/// The columns cross-module search matches on. One definition, shared by the
+/// cache's scoped search and the mail search provider's spec, so the documented
+/// recall surface ([M006](../../docs/adr/M006-mail-search-cached.md)) is stated
+/// once.
+pub const SEARCH_COLUMNS: &[&str] = &["subject", "from_addr", "to_addr"];
 
 /// Account-scoped free-text search over the envelope cache — the CLI's
 /// `mail search --cached` local path ([M006](../../docs/adr/M006-mail-search-cached.md)).
@@ -1051,6 +1005,32 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].uid, 2, "newest first");
         assert_eq!(rows[1].uid, 1);
+    }
+
+    /// The cross-module search predicate now lives in
+    /// `search::LocalSearch::where_clause`; this asserts it against the real
+    /// envelope table, so the cache's documented recall surface is still
+    /// covered end to end ([S003](../../docs/adr/S003-query-semantics.md)).
+    async fn search_envelopes(pool: &SqlitePool, tokens: &[&str]) -> Result<Vec<CachedEnvelope>> {
+        let Some((where_clause, binds)) =
+            crate::search::LocalSearch::where_clause(SEARCH_COLUMNS, tokens)
+        else {
+            return Ok(Vec::new());
+        };
+        let sql = format!(
+            "SELECT account, folder, uid, date, from_addr, subject, flags, message_id, size, to_addr, fetched_at \
+             FROM envelopes WHERE {where_clause} ORDER BY date DESC"
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for b in &binds {
+            query = query.bind(b);
+        }
+        let rows = query.fetch_all(pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(row_to_cached_envelope(&r));
+        }
+        Ok(dedup_repeated_message_ids(out))
     }
 
     #[tokio::test]

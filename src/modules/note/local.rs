@@ -19,7 +19,7 @@ use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::note::backend::{
     NoteAppended, NoteBackend, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
 };
-use crate::search::{Hit, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
 
 const CREATE_NOTES_SQL: &str = "CREATE TABLE IF NOT EXISTS notes (\
     id TEXT PRIMARY KEY, \
@@ -356,97 +356,49 @@ async fn upsert_prop(pool: &SqlitePool, note_id: &str, key: &str, value: &str) -
 
 // ============ Cross-module search (Phase 11) ============
 
-/// Per-module hard cap, enforced inside the provider
-/// ([S004](../../../docs/adr/S004-execution-model.md)).
-const SEARCH_PER_MODULE_CAP: usize = 50;
-
 /// Maximum snippet length returned to the aggregator. Long bodies are
 /// truncated at this many characters; the aggregator caps further by
 /// `global_limit`, so the upstream consumer never sees arbitrarily large
 /// snippets ([S002](../../../docs/adr/S002-hit-normalization.md)).
 const SNIPPET_MAX_CHARS: usize = 200;
 
-/// Cross-module search (Phase 11): return note hits whose `title` or
-/// `content` matches the query.
+/// What this module contributes to cross-module search: a note matches on
+/// either its title or its body
+/// ([S003](../../../docs/adr/S003-query-semantics.md) token OR across columns).
+/// Tokenising, the GLOB predicate and the cap live in [`LocalSearch`].
+const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
+    module: "note",
+    kind: "page",
+    select: "id, title, content, updated_at",
+    from: "notes",
+    columns: &["title", "content"],
+    order_by: "updated_at DESC, id ASC",
+    group_by: None,
+    dedup_by: None,
+};
+
+/// Cross-module search (Phase 11): notes whose `title` or `content` matches.
 ///
-/// - Tokenize `q.raw` by whitespace, OR over tokens, case-insensitive
-///   GLOB substring over `title` OR `content`
-///   ([S003](../../../docs/adr/S003-query-semantics.md)).
-/// - Per-module hard cap = [`SEARCH_PER_MODULE_CAP`] (50); the
-///   aggregator applies its own global cap on top.
-/// - `ts` is `updated_at` (UTC, RFC3339) — the module's primary edit
-///   time ([S005](../../../docs/adr/S005-time-semantics-scope.md)).
+/// - `ts` is `updated_at` (UTC, RFC3339) — the module's primary edit time
+///   ([S005](../../../docs/adr/S005-time-semantics-scope.md)).
 /// - `snippet` is the first [`SNIPPET_MAX_CHARS`] chars of `content`.
 #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub async fn search_for_search(account: &NoteAccount, q: &SearchQuery) -> Result<Vec<Hit>> {
-    let tokens: Vec<&str> = q.tokens();
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Build the WHERE clause manually so we can mix title + content in
-    // one statement with continuous placeholder numbering.
-    let mut params: Vec<String> = Vec::new();
-    let mut conds: Vec<String> = Vec::new();
-    for t in &tokens {
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        params.push(format!("*{lower}*"));
-        let idx = params.len();
-        conds.push(format!("lower(title) GLOB ?{idx}"));
-        params.push(format!("*{lower}*"));
-        let idx2 = params.len();
-        conds.push(format!("lower(content) GLOB ?{idx2}"));
-    }
-    if conds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let where_clause = conds.join(" OR ");
-
-    let cap = q.limit.unwrap_or(SEARCH_PER_MODULE_CAP);
-    params.push(cap.to_string());
-    let cap_idx = params.len();
-
-    let sql = format!(
-        "SELECT id, title, content, updated_at FROM notes \
-         WHERE {where_clause} \
-         ORDER BY updated_at DESC, id ASC LIMIT ?{cap_idx}"
-    );
-
     let pool = open(account).await?;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for p in &params {
-        query = query.bind(p);
-    }
-
-    let rows = query.fetch_all(&pool).await?;
-    let hits = rows
-        .iter()
-        .map(|r| {
-            let id: String = r.get("id");
-            let title: String = r.get("title");
-            let content: String = r.get("content");
-            let updated_at: String = r.get("updated_at");
-            let ts = crate::util::datetime::parse_rfc3339(&updated_at);
-            let snippet = snippet_from_content(&content, SNIPPET_MAX_CHARS);
-            Hit {
-                module: "note",
-                account: Some(account.name.clone()),
-                id,
-                title,
-                snippet,
-                // local note has no URL; agents use module+id.
-                url: None,
-                ts,
-                kind: "page",
-                // This module's own SQLite DB is the source of truth (F020).
-                stale: false,
-            }
+    LocalSearch::run(&pool, &SEARCH_SPEC, q, |r| {
+        let content: String = r.get("content");
+        let updated_at: String = r.get("updated_at");
+        Some(HitDraft {
+            account: Some(account.name.clone()),
+            id: r.get("id"),
+            title: r.get("title"),
+            snippet: snippet_from_content(&content, SNIPPET_MAX_CHARS),
+            // local note has no URL; agents use module+id.
+            url: None,
+            ts: crate::util::datetime::parse_rfc3339(&updated_at),
         })
-        .collect();
-    Ok(hits)
+    })
+    .await
 }
 
 /// Build a short snippet from the note body: first non-empty line,

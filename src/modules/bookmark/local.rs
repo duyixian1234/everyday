@@ -12,7 +12,7 @@ use crate::config::{BookmarkAccount, Config};
 use crate::error::Result;
 use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkBackend, BookmarkItem};
 use crate::modules::local::{connect, resolve_db_path};
-use crate::search::{Hit, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
 
 /// Table creation statements: the bookmark master table + the tag association table.
 const CREATE_BOOKMARKS_SQL: &str = "CREATE TABLE IF NOT EXISTS bookmarks (\
@@ -231,96 +231,47 @@ pub async fn fetch_for_timeline(
 
 // ============ Cross-module search (Phase 11) ============
 
-/// Per-module hard cap, enforced inside the provider
-/// ([S004](../../../docs/adr/S004-execution-model.md)).
-const SEARCH_PER_MODULE_CAP: usize = 50;
+/// What this module contributes to cross-module search. A bookmark matches on
+/// its title, its url, or any of its tags — the tag column lives in the joined
+/// `bookmark_tags` table, which is why this spec carries a `group_by` (a
+/// bookmark with two matching tags must still be one hit).
+const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
+    module: "bookmark",
+    kind: "bookmark",
+    select: "b.id, b.url, b.title, b.created_at",
+    from: "bookmarks b LEFT JOIN bookmark_tags t ON t.bookmark_id = b.id",
+    columns: &["b.title", "b.url", "t.tag"],
+    order_by: "b.created_at DESC, b.id ASC",
+    group_by: Some("b.id"),
+    dedup_by: None,
+};
 
-/// Cross-module search (Phase 11): return bookmark hits whose `title`,
-/// `url`, or any tag matches the query (OR over tokens, case-insensitive
-/// GLOB).
+/// Cross-module search (Phase 11): bookmarks whose `title`, `url`, or any tag
+/// matches the query.
 ///
 /// `ts` is `created_at` (UTC, RFC3339) — the module's primary time
 /// ([S005](../../../docs/adr/S005-time-semantics-scope.md)).
 ///
-/// Search covers the account's local SQLite store (live-fetch-on-search rejected by
-/// [S005](../../../docs/adr/S005-time-semantics-scope.md)).
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
+/// Search covers the account's local SQLite store (live-fetch-on-search rejected
+/// by [S005](../../../docs/adr/S005-time-semantics-scope.md)).
 pub async fn search_for_search(account: &BookmarkAccount, q: &SearchQuery) -> Result<Vec<Hit>> {
-    let tokens: Vec<&str> = q.tokens();
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Build a WHERE clause that ORs GLOB matches across title, url, and
-    // (via JOIN bookmark_tags) tag columns.
-    let mut params: Vec<String> = Vec::new();
-    let mut conds: Vec<String> = Vec::new();
-    for t in &tokens {
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        for col in ["b.title", "b.url", "t.tag"] {
-            params.push(format!("*{lower}*"));
-            let idx = params.len();
-            conds.push(format!("lower({col}) GLOB ?{idx}"));
-        }
-    }
-    if conds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let where_clause = conds.join(" OR ");
-
-    let cap = q.limit.unwrap_or(SEARCH_PER_MODULE_CAP);
-    params.push(cap.to_string());
-    let cap_idx = params.len();
-
-    // LEFT JOIN so a bookmark with no tags still surfaces when its
-    // title/url matches.
-    let sql = format!(
-        "SELECT b.id, b.url, b.title, b.created_at FROM bookmarks b \
-         LEFT JOIN bookmark_tags t ON t.bookmark_id = b.id \
-         WHERE {where_clause} \
-         GROUP BY b.id \
-         ORDER BY b.created_at DESC, b.id ASC \
-         LIMIT ?{cap_idx}"
-    );
-
     let pool = open(account).await?;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for p in &params {
-        query = query.bind(p);
-    }
-
-    let rows = query.fetch_all(&pool).await?;
-    let hits = rows
-        .iter()
-        .map(|r| {
-            let id: String = r.get("id");
-            let url: String = r.get("url");
-            let title: String = r.get("title");
-            let created_at: String = r.get("created_at");
-            let ts = crate::util::datetime::parse_rfc3339(&created_at);
-            let snippet = if url.is_empty() {
+    LocalSearch::run(&pool, &SEARCH_SPEC, q, |r| {
+        let url: String = r.get("url");
+        Some(HitDraft {
+            account: Some(account.name.clone()),
+            id: r.get("id"),
+            title: r.get("title"),
+            snippet: if url.is_empty() {
                 String::new()
             } else {
                 url.clone()
-            };
-            Hit {
-                module: "bookmark",
-                account: Some(account.name.clone()),
-                id,
-                title,
-                snippet,
-                url: if url.is_empty() { None } else { Some(url) },
-                ts,
-                kind: "bookmark",
-                // This module's own SQLite DB is the source of truth (F020).
-                stale: false,
-            }
+            },
+            url: if url.is_empty() { None } else { Some(url) },
+            ts: crate::util::datetime::parse_rfc3339(&r.get::<String, _>("created_at")),
         })
-        .collect();
-    Ok(hits)
+    })
+    .await
 }
 
 /// Provider adapter: implements [`Searchable`] for one local bookmark account.

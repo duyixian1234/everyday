@@ -27,11 +27,7 @@ use crate::config::Config;
 use crate::config::RssFeed;
 use crate::error::{AgentError, Result};
 use crate::modules::rss;
-use crate::search::{Hit, SearchQuery, Searchable};
-
-/// Per-module hard cap, enforced inside the provider
-/// ([S004](../../docs/adr/S004-execution-model.md)).
-const SEARCH_PER_MODULE_CAP: usize = 50;
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
 
 const CREATE_RSS_ITEMS_SQL: &str = "CREATE TABLE IF NOT EXISTS rss_items (\
     guid TEXT PRIMARY KEY, \
@@ -212,91 +208,52 @@ pub async fn query_items(
     Ok(out)
 }
 
-/// Cross-module search (Phase 11): return RSS hits whose `title` or
-/// `summary` matches the query (OR over tokens, case-insensitive GLOB).
+/// What this module contributes to cross-module search. An entry matches on its
+/// title or its summary
+/// ([S005](../../docs/adr/S005-time-semantics-scope.md)). Undated entries sort
+/// last rather than disappearing, so a feed that omits `pubDate` stays
+/// searchable.
+const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
+    module: "rss",
+    kind: "item",
+    select: "guid, feed_name, feed_url, title, summary, link, author, published",
+    from: "rss_items",
+    columns: &["title", "summary"],
+    order_by: "(published IS NULL), published DESC, fetched_at DESC",
+    group_by: None,
+    dedup_by: None,
+};
+
+/// Cross-module search (Phase 11): RSS entries whose `title` or `summary`
+/// matches the query.
 ///
 /// `ts` is the entry's `published` time when available — UTC, RFC3339
 /// ([S005](../../docs/adr/S005-time-semantics-scope.md)). `Hit.url` carries
-/// the entry link for direct navigation.
-///
-/// Note: RSS has no account concept, so `Hit.account` is `None`.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
+/// the entry link for direct navigation. RSS has no account concept, so
+/// `Hit.account` is `None`.
 pub async fn search_for_search(q: &SearchQuery) -> Result<Vec<Hit>> {
-    let tokens: Vec<&str> = q.tokens();
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut params: Vec<String> = Vec::new();
-    let mut conds: Vec<String> = Vec::new();
-    for t in &tokens {
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        for col in ["title", "summary"] {
-            params.push(format!("*{lower}*"));
-            let idx = params.len();
-            conds.push(format!("lower({col}) GLOB ?{idx}"));
-        }
-    }
-    if conds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let where_clause = conds.join(" OR ");
-
-    let cap = q.limit.unwrap_or(SEARCH_PER_MODULE_CAP);
-    params.push(cap.to_string());
-    let cap_idx = params.len();
-
-    let sql = format!(
-        "SELECT guid, feed_name, feed_url, title, summary, link, author, published \
-         FROM rss_items \
-         WHERE {where_clause} \
-         ORDER BY (published IS NULL), published DESC, fetched_at DESC \
-         LIMIT ?{cap_idx}"
-    );
-
     let pool = open().await?;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for p in &params {
-        query = query.bind(p);
-    }
-
-    let rows = query.fetch_all(&pool).await?;
-    let hits = rows
-        .iter()
-        .map(|r| {
-            let guid: String = r.get("guid");
-            let title: String = r.get("title");
-            let summary: String = r.get("summary");
-            let link: String = r.get("link");
-            let _author: String = r.get("author");
-            let published: Option<String> = r.get("published");
-            let ts = published
+    LocalSearch::run(&pool, &SEARCH_SPEC, q, |r| {
+        let link: String = r.get("link");
+        let published: Option<String> = r.get("published");
+        let summary: String = r.get("summary");
+        let snippet = if summary.chars().count() > 200 {
+            format!("{}…", crate::util::strings::truncate_chars(&summary, 200))
+        } else {
+            summary
+        };
+        Some(HitDraft {
+            account: None,
+            id: r.get("guid"),
+            title: r.get("title"),
+            snippet,
+            url: if link.is_empty() { None } else { Some(link) },
+            ts: published
                 .as_deref()
-                .and_then(crate::util::datetime::parse_rfc3339);
-            let snippet = if summary.chars().count() > 200 {
-                format!("{}…", crate::util::strings::truncate_chars(&summary, 200))
-            } else {
-                summary
-            };
-            Hit {
-                module: "rss",
-                account: None,
-                id: guid,
-                title,
-                snippet,
-                url: if link.is_empty() { None } else { Some(link) },
-                ts,
-                kind: "item",
-                // The item cache is authoritative for search (S005); only the
-                // fetch path consults the network (F020).
-                stale: false,
-            }
+                .and_then(crate::util::datetime::parse_rfc3339),
         })
-        .collect();
-    Ok(hits)
+    })
+    .await
 }
 
 /// Provider adapter: implements [`Searchable`] for the single RSS cache.

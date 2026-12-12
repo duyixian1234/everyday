@@ -14,7 +14,7 @@ use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::todo::backend::{
     STATUS_DONE, STATUS_TODO, TodoAdded, TodoBackend, TodoDeleted, TodoItem, TodoStatusSet,
 };
-use crate::search::{Hit, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
 
 /// Table creation SQL: the todos table (includes the `updated_at` column used for timeline incremental pulls).
 const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS todos (\
@@ -332,95 +332,53 @@ pub async fn fetch_deletions_for_timeline(
 
 // ============ Cross-module search (Phase 11) ============
 
-/// Per-module hard cap, enforced inside the provider
-/// ([S004](../../../docs/adr/S004-execution-model.md)).
-const SEARCH_PER_MODULE_CAP: usize = 50;
+/// What this module contributes to cross-module search: the table, the matched
+/// columns and the ordering. Tokenising, the GLOB predicate, the metacharacter
+/// guard and the cap all live in [`LocalSearch`], so they cannot drift from the
+/// other modules' providers.
+///
+/// `ts` is `updated_at` ([S005](../../../docs/adr/S005-time-semantics-scope.md)):
+/// the module's primary edit time, falling back to `created_at` when the todo is
+/// untouched since it was added. The same expression drives the ordering, so the
+/// time a hit reports and the time it sorts by cannot disagree.
+const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
+    module: "todo",
+    kind: "task",
+    select: "id, title, status, created_at, updated_at",
+    from: "active_todos",
+    columns: &["title"],
+    order_by: "(CASE WHEN updated_at = '' THEN created_at ELSE updated_at END) DESC, id ASC",
+    group_by: None,
+    dedup_by: None,
+};
 
-/// Cross-module search (Phase 11): return todo hits whose `title` matches
-/// the query (OR over tokens, case-insensitive GLOB).
+/// Cross-module search (Phase 11): todos whose `title` matches the query.
 ///
-/// `ts` is `updated_at` (UTC, RFC3339) — the module's primary edit time
-/// ([S005](../../../docs/adr/S005-time-semantics-scope.md)); falls back to
-/// `created_at` when `updated_at` is the default empty string (untouched
-/// after add).
-///
-/// Search covers the account's local SQLite store (live-fetch-on-search rejected by
-/// [S005](../../../docs/adr/S005-time-semantics-scope.md)).
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
+/// Search covers the account's local SQLite store (live-fetch-on-search rejected
+/// by [S005](../../../docs/adr/S005-time-semantics-scope.md)); `active_todos`
+/// already hides soft-deleted rows
+/// ([R024](../../../docs/adr/R024-local-provider-soft-delete.md)).
 pub async fn search_for_search(account: &TodoAccount, q: &SearchQuery) -> Result<Vec<Hit>> {
-    let tokens: Vec<&str> = q.tokens();
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut params: Vec<String> = Vec::new();
-    let mut conds: Vec<String> = Vec::new();
-    for t in &tokens {
-        if t.is_empty() {
-            continue;
-        }
-        let lower = t.to_ascii_lowercase();
-        params.push(format!("*{lower}*"));
-        let idx = params.len();
-        conds.push(format!("lower(title) GLOB ?{idx}"));
-    }
-    if conds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let where_clause = conds.join(" OR ");
-
-    let cap = q.limit.unwrap_or(SEARCH_PER_MODULE_CAP);
-    params.push(cap.to_string());
-    let cap_idx = params.len();
-
-    // ORDER BY ts DESC: prefer updated_at when set, otherwise created_at.
-    // SQLite's CASE expression compares two columns and picks the larger
-    // (lexicographic RFC3339 = chronological).
-    let sql = format!(
-        "SELECT id, title, status, created_at, updated_at FROM active_todos \
-         WHERE {where_clause} \
-         ORDER BY (CASE WHEN updated_at = '' THEN created_at ELSE updated_at END) DESC, id ASC \
-         LIMIT ?{cap_idx}"
-    );
-
     let pool = open(account).await?;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for p in &params {
-        query = query.bind(p);
-    }
-
-    let rows = query.fetch_all(&pool).await?;
-    let hits = rows
-        .iter()
-        .map(|r| {
-            let id: String = r.get("id");
-            let title: String = r.get("title");
-            let status: String = r.get("status");
-            let created_at: String = r.get("created_at");
-            let updated_at: String = r.get("updated_at");
-            // ts prefers updated_at, falls back to created_at.
-            let ts_str = if updated_at.is_empty() {
-                created_at
-            } else {
-                updated_at
-            };
-            let ts = crate::util::datetime::parse_rfc3339(&ts_str);
-            let snippet = status; // single-token snippet for todos
-            Hit {
-                module: "todo",
-                account: Some(account.name.clone()),
-                id,
-                title,
-                snippet,
-                url: None,
-                ts,
-                kind: "task",
-                // This module's own SQLite DB is the source of truth (F020).
-                stale: false,
-            }
+    LocalSearch::run(&pool, &SEARCH_SPEC, q, |r| {
+        let created_at: String = r.get("created_at");
+        let updated_at: String = r.get("updated_at");
+        // ts prefers updated_at, falls back to created_at.
+        let ts_str = if updated_at.is_empty() {
+            created_at
+        } else {
+            updated_at
+        };
+        Some(HitDraft {
+            account: Some(account.name.clone()),
+            id: r.get("id"),
+            title: r.get("title"),
+            snippet: r.get("status"), // single-token snippet for todos
+            url: None,
+            ts: crate::util::datetime::parse_rfc3339(&ts_str),
         })
-        .collect();
-    Ok(hits)
+    })
+    .await
 }
 
 /// Provider adapter: implements [`Searchable`] for one local todo account.

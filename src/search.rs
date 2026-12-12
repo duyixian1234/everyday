@@ -21,6 +21,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use sqlx::Row;
 
 use crate::config::Config;
 use crate::error::{AgentError, Result};
@@ -288,7 +289,6 @@ impl Default for SearchRegistry {
 /// skip this token to avoid injection". This is the conservative path:
 /// user-supplied tokens are NEVER wrapped into a GLOB that would match
 /// arbitrary text.
-#[allow(dead_code)] // helper for upcoming local SQLite GLOB providers.
 pub fn glob_substring(token: &str) -> Option<String> {
     if token.is_empty() {
         return None;
@@ -299,40 +299,191 @@ pub fn glob_substring(token: &str) -> Option<String> {
     Some(format!("*{}*", token.to_ascii_lowercase()))
 }
 
-/// Build an OR-of-tokens SQL filter expression for one column, plus the
-/// bound parameter list. Returns the SQL fragment (e.g.
-/// `lower(col) GLOB ?1 OR lower(col) GLOB ?2`) and a Vec<String> of the
-/// patterns to bind (already lowered).
+/// Per-module result cap applied by every provider
+/// ([S004](../docs/adr/S004-execution-model.md)).
 ///
-/// Example:
-/// ```
-/// use everyday::search::build_glob_or;
-/// let (sql, params) = build_glob_or("title", &["rust", "cli"]);
-/// assert_eq!(sql, "(lower(title) GLOB ?1 OR lower(title) GLOB ?2)");
-/// assert_eq!(params, vec!["*rust*".to_string(), "*cli*".to_string()]);
-/// ```
-#[allow(dead_code)] // helper for upcoming local SQLite GLOB providers.
-pub fn build_glob_or(column: &str, tokens: &[&str]) -> (String, Vec<String>) {
-    let mut patterns = Vec::with_capacity(tokens.len());
-    for t in tokens {
-        // Lowercase the token at bind time, so `?N` matches `lower(col)`.
-        let lower = t.to_ascii_lowercase();
-        patterns.push(format!("*{lower}*"));
+/// One definition, because it used to be six copies of
+/// `const SEARCH_PER_MODULE_CAP: usize = 50` plus a bare literal in the mail
+/// provider — six places to change for a policy the aggregator owns.
+pub const PER_MODULE_CAP: usize = 50;
+
+/// The provider-supplied half of a hit: everything a module knows, with none of
+/// the cross-module bookkeeping.
+///
+/// Providers fill this instead of a `Hit`. `module`, `kind` and `stale` are
+/// supplied by [`LocalSearchSpec`] / [`LocalSearch`] on the way out, so a new
+/// field of that kind costs one place rather than one per provider — the F020
+/// change (`stale`) had to touch seven.
+///
+/// (`stale` itself stays explicit in [`Hit`] with no `Default`: F020 chose
+/// compile failure over silently-wrong providers, and that reasoning still
+/// holds. Providers simply no longer each spell it out.)
+#[derive(Debug, Clone)]
+pub struct HitDraft {
+    pub account: Option<String>,
+    pub id: String,
+    pub title: String,
+    pub snippet: String,
+    pub url: Option<String>,
+    pub ts: Option<DateTime<Utc>>,
+}
+
+/// Declarative description of one module's local SQLite search.
+///
+/// This is the whole interface a SQL-backed provider supplies: where to look,
+/// which columns match, how to order. The matching itself (tokenising, the
+/// GLOB predicate, the metacharacter guard, the cap) lives in
+/// [`LocalSearch::run`] so it cannot drift per module.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalSearchSpec {
+    /// `module` stamped onto every hit; also the `--module` filter key.
+    pub module: &'static str,
+    /// `kind` stamped onto every hit.
+    pub kind: &'static str,
+    /// `SELECT` list, verbatim.
+    pub select: &'static str,
+    /// `FROM` clause including any joins, verbatim.
+    pub from: &'static str,
+    /// Columns matched with `lower(col) GLOB ?`, OR'd across tokens and columns.
+    pub columns: &'static [&'static str],
+    /// `ORDER BY` body, verbatim.
+    pub order_by: &'static str,
+    /// Optional `GROUP BY` body (bookmark joins its tag table and needs one).
+    pub group_by: Option<&'static str>,
+    /// Optional dedup identity column, used when one physical entity can appear
+    /// as several rows (a mail filed in two folders, a message left behind by a
+    /// pre-canonicalisation cache). Rows repeating an already-seen non-empty
+    /// value are dropped; empty values never merge, because two distinct
+    /// entities may both lack the field.
+    ///
+    /// Dedup happens **after** the cap is applied, matching the reader's view
+    /// the cache already served ([M008](../docs/adr/M008-mail-folder-key-canonicalization.md)):
+    /// the alternative would let one duplicated message crowd out a distinct
+    /// one.
+    pub dedup_by: Option<&'static str>,
+}
+
+/// Run a local SQLite search described by a [`LocalSearchSpec`].
+///
+/// Implements the whole per-module contract once
+/// ([S003](../docs/adr/S003-query-semantics.md) token semantics,
+/// [R008](../docs/adr/R008-sql-glob-not-like.md) GLOB-not-LIKE,
+/// [S004](../docs/adr/S004-execution-model.md) cap):
+///
+/// 1. tokens come from the query; a token carrying GLOB metacharacters is
+///    dropped rather than sanitised, so a user can never widen the match;
+/// 2. no usable token → no rows, without touching the database;
+/// 3. `LIMIT` is the per-call `limit` or [`PER_MODULE_CAP`];
+/// 4. each row is turned into a [`HitDraft`] by the caller's closure, and the
+///    module/kind/staleness bookkeeping is filled in here.
+///
+/// `stale` is always `false`: the local store **is** the source of truth for
+/// every provider that uses this. The one module that can be behind (`cal`)
+/// serves an in-memory snapshot and does not go through this path
+/// ([F020](../docs/adr/F020-hit-staleness.md)).
+pub struct LocalSearch;
+
+impl LocalSearch {
+    /// Build the `WHERE` fragment and its bind list for `q` over `columns`.
+    ///
+    /// Exposed because the token/GLOB contract
+    /// ([S003](../docs/adr/S003-query-semantics.md)) is worth asserting directly,
+    /// not only through a table: a test that re-implements this predicate proves
+    /// nothing about the predicate that ships.
+    ///
+    /// The metacharacter guard lives **here**, not in a caller: a token
+    /// containing `* ? [ ]` is dropped rather than escaped, so no caller can
+    /// accidentally hand a wildcard to `GLOB` and widen the match.
+    ///
+    /// Returns `None` when no token survives the guard — callers must treat that
+    /// as "no rows" without querying.
+    pub fn where_clause(columns: &[&str], tokens: &[&str]) -> Option<(String, Vec<String>)> {
+        let mut params: Vec<String> = Vec::new();
+        let mut conds: Vec<String> = Vec::new();
+        for token in tokens {
+            let Some(pattern) = glob_substring(token) else {
+                continue;
+            };
+            for col in columns {
+                params.push(pattern.clone());
+                let idx = params.len();
+                conds.push(format!("lower({col}) GLOB ?{idx}"));
+            }
+        }
+        if conds.is_empty() {
+            return None;
+        }
+        Some((conds.join(" OR "), params))
     }
-    let placeholders: Vec<String> = (1..=patterns.len()).map(|i| format!("?{i}")).collect();
-    let expr = placeholders
-        .iter()
-        .map(|p| format!("lower({column}) GLOB {p}"))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let sql = if placeholders.is_empty() {
-        // No usable tokens -> short-circuit false so callers can
-        // skip the OR clause entirely.
-        "0=1".to_string()
-    } else {
-        format!("({expr})")
-    };
-    (sql, patterns)
+
+    /// Execute `spec` against `pool` under `q`, mapping rows with `map`.
+    pub async fn run<F>(
+        pool: &sqlx::SqlitePool,
+        spec: &LocalSearchSpec,
+        q: &SearchQuery,
+        map: F,
+    ) -> Result<Vec<Hit>>
+    where
+        F: Fn(&sqlx::sqlite::SqliteRow) -> Option<HitDraft>,
+    {
+        // 1. Tokenise, dropping anything that cannot safely become a GLOB.
+        let tokens: Vec<&str> = q
+            .tokens()
+            .into_iter()
+            .filter(|t| glob_substring(t).is_some())
+            .collect();
+        let Some((where_clause, params)) = Self::where_clause(spec.columns, &tokens) else {
+            return Ok(Vec::new());
+        };
+
+        // 3. Cap. The value is inlined rather than bound: sqlx does not accept a
+        //    placeholder in LIMIT across every backend this runs on.
+        let cap = q.limit.unwrap_or(PER_MODULE_CAP);
+        let mut sql = format!(
+            "SELECT {} FROM {} WHERE {}",
+            spec.select, spec.from, where_clause
+        );
+        if let Some(group_by) = spec.group_by {
+            sql.push_str(&format!(" GROUP BY {group_by}"));
+        }
+        sql.push_str(&format!(" ORDER BY {} LIMIT {cap}", spec.order_by));
+
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for p in &params {
+            query = query.bind(p);
+        }
+        let rows = query.fetch_all(pool).await?;
+
+        // 4. Project. The closure owns only what it alone knows (identity,
+        //    title, snippet, time); the bookkeeping is applied here.
+        let mut hits = Vec::with_capacity(rows.len());
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in &rows {
+            let Some(draft) = map(row) else { continue };
+            if let Some(column) = spec.dedup_by {
+                let key: Option<String> = row.try_get(column).ok();
+                // Only a non-empty value identifies a row; a missing/blank one
+                // is a distinct entity, not a duplicate of the previous blank.
+                if let Some(key) = key.filter(|k| !k.trim().is_empty())
+                    && !seen.insert(key)
+                {
+                    continue;
+                }
+            }
+            hits.push(Hit {
+                module: spec.module,
+                account: draft.account,
+                id: draft.id,
+                title: draft.title,
+                snippet: draft.snippet,
+                url: draft.url,
+                ts: draft.ts,
+                kind: spec.kind,
+                stale: false,
+            });
+        }
+        Ok(hits)
+    }
 }
 
 #[cfg(test)]
@@ -368,18 +519,192 @@ mod tests {
     }
 
     #[test]
-    fn build_glob_or_emits_placeholders() {
-        let (sql, params) = build_glob_or("title", &["Rust", "CLI"]);
-        assert_eq!(sql, "(lower(title) GLOB ?1 OR lower(title) GLOB ?2)");
+    fn where_clause_emits_one_placeholder_per_column() {
+        let (sql, params) = LocalSearch::where_clause(&["title"], &["Rust", "CLI"]).unwrap();
+        assert_eq!(sql, "lower(title) GLOB ?1 OR lower(title) GLOB ?2");
         assert_eq!(params, vec!["*rust*", "*cli*"]);
     }
 
     #[test]
-    fn build_glob_or_short_circuits_when_no_tokens() {
-        let (sql, params) = build_glob_or("title", &[]);
-        // No usable tokens -> false predicate (no rows match).
-        assert_eq!(sql, "0=1");
-        assert!(params.is_empty());
+    fn where_clause_ors_every_column_for_each_token() {
+        // title+content: two tokens -> four placeholders, OR'd flat.
+        let (sql, params) = LocalSearch::where_clause(&["title", "content"], &["a"]).unwrap();
+        assert_eq!(sql, "lower(title) GLOB ?1 OR lower(content) GLOB ?2");
+        assert_eq!(params, vec!["*a*", "*a*"]);
+    }
+
+    #[test]
+    fn where_clause_returns_none_without_tokens() {
+        // No usable token means no rows, without touching the database.
+        assert!(LocalSearch::where_clause(&["title"], &[]).is_none());
+    }
+
+    #[test]
+    fn where_clause_drops_metacharacter_tokens() {
+        // A wildcard token is never handed to GLOB — the guard is inside the
+        // builder, so no caller can bypass it.
+        assert!(LocalSearch::where_clause(&["title"], &["*"]).is_none());
+        assert!(LocalSearch::where_clause(&["title"], &["a?b"]).is_none());
+        // A usable token next to an unusable one still yields a predicate for
+        // the usable one only.
+        let (sql, params) = LocalSearch::where_clause(&["title"], &["ok", "*"]).unwrap();
+        assert_eq!(sql, "lower(title) GLOB ?1");
+        assert_eq!(params, vec!["*ok*"]);
+    }
+
+    // ---- LocalSearch: cap, projection and dedup ----
+
+    fn local_spec(dedup_by: Option<&'static str>) -> LocalSearchSpec {
+        LocalSearchSpec {
+            module: "t",
+            kind: "thing",
+            select: "id, title, ident",
+            from: "things",
+            columns: &["title"],
+            order_by: "id ASC",
+            group_by: None,
+            dedup_by,
+        }
+    }
+
+    async fn local_pool(rows: &[(&str, &str, &str)]) -> sqlx::SqlitePool {
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(":memory:")
+            .create_if_missing(true);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE things (id TEXT, title TEXT, ident TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (id, title, ident) in rows {
+            sqlx::query("INSERT INTO things (id, title, ident) VALUES (?, ?, ?)")
+                .bind(id)
+                .bind(title)
+                .bind(ident)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool
+    }
+
+    fn map_row(r: &sqlx::sqlite::SqliteRow) -> Option<HitDraft> {
+        Some(HitDraft {
+            account: None,
+            id: r.get("id"),
+            title: r.get("title"),
+            snippet: String::new(),
+            url: None,
+            ts: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn local_search_stamps_module_kind_and_never_stale() {
+        let pool = local_pool(&[("a", "match", "x")]).await;
+        let hits = LocalSearch::run(
+            &pool,
+            &local_spec(None),
+            &SearchQuery::new("match"),
+            map_row,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        // Bookkeeping the provider no longer spells out per module.
+        assert_eq!(hits[0].module, "t");
+        assert_eq!(hits[0].kind, "thing");
+        assert!(!hits[0].stale, "local store is the source of truth (F020)");
+    }
+
+    #[tokio::test]
+    async fn local_search_applies_per_module_cap() {
+        let rows: Vec<(String, String, String)> = (0..PER_MODULE_CAP + 10)
+            .map(|i| (format!("id{i:03}"), "match".to_string(), "x".to_string()))
+            .collect();
+        let borrowed: Vec<(&str, &str, &str)> = rows
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let pool = local_pool(&borrowed).await;
+        let hits = LocalSearch::run(
+            &pool,
+            &local_spec(None),
+            &SearchQuery::new("match"),
+            map_row,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), PER_MODULE_CAP, "cap comes from the aggregator");
+    }
+
+    #[tokio::test]
+    async fn local_search_per_call_limit_overrides_the_cap() {
+        let pool = local_pool(&[
+            ("a", "match", "x"),
+            ("b", "match", "y"),
+            ("c", "match", "z"),
+        ])
+        .await;
+        let mut q = SearchQuery::new("match");
+        q.limit = Some(2);
+        let hits = LocalSearch::run(&pool, &local_spec(None), &q, map_row)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn local_search_dedups_by_identity_column() {
+        // One physical mail, two folder placements: one hit for a reader.
+        let pool = local_pool(&[
+            ("a", "match", "msg-1"),
+            ("b", "match", "msg-1"),
+            ("c", "match", "msg-2"),
+        ])
+        .await;
+        let hits = LocalSearch::run(
+            &pool,
+            &local_spec(Some("ident")),
+            &SearchQuery::new("match"),
+            map_row,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2, "the repeated identity is dropped once");
+    }
+
+    #[tokio::test]
+    async fn local_search_never_merges_blank_identities() {
+        // Two distinct entities may both lack the field; neither is a duplicate.
+        let pool = local_pool(&[("a", "match", ""), ("b", "match", "")]).await;
+        let hits = LocalSearch::run(
+            &pool,
+            &local_spec(Some("ident")),
+            &SearchQuery::new("match"),
+            map_row,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn local_search_with_no_usable_token_skips_the_database() {
+        // A dropped table proves the query never ran.
+        let pool = local_pool(&[]).await;
+        sqlx::query("DROP TABLE things")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let hits = LocalSearch::run(&pool, &local_spec(None), &SearchQuery::new("  "), map_row)
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
     }
 
     /// Provider that returns Ok with a fixed list of hits, used to verify

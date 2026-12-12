@@ -25,7 +25,8 @@ use crate::modules::imap_utf7::decode_imap_utf7;
 use crate::modules::{Executor, parse_simple_args};
 use crate::modules::{email_cache, email_pool};
 use crate::output::{Output, TypedValue};
-use crate::search::{Hit, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
+use sqlx::Row;
 use sqlx::sqlite::SqlitePool;
 
 pub struct EmailModule {
@@ -1838,6 +1839,26 @@ async fn fetch_timeline_summaries(
     Ok(entries)
 }
 
+/// What search contributes for mail: the envelope cache, scanned across every
+/// account and folder in one statement (the cache is authoritative for search,
+/// [S007](../../docs/adr/S007-mail-search-local-cache.md)).
+///
+/// The cache has no body or headers, so the matched columns are the three the
+/// envelope actually stores — the documented recall difference from IMAP
+/// `SEARCH TEXT` ([M006](../../docs/adr/M006-mail-search-cached.md)).
+const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
+    module: "mail",
+    kind: "mail",
+    select: "account, folder, uid, date, from_addr, subject, flags, message_id, size, to_addr, fetched_at",
+    from: "envelopes",
+    columns: email_cache::SEARCH_COLUMNS,
+    order_by: "date DESC",
+    group_by: None,
+    // One physical mail can sit in several folders (or, in a cache written
+    // before M008, under two spellings); a reader sees one message.
+    dedup_by: Some("message_id"),
+};
+
 /// Search adapter: implements [`Searchable`] for the mail module by querying
 /// the local envelope cache (`mail_cache.db`) — NOT live IMAP `SEARCH`.
 ///
@@ -1878,14 +1899,6 @@ impl Searchable for MailSearchProvider {
     }
 
     async fn search(&self, q: &SearchQuery, _cfg: &Config) -> Result<Vec<Hit>> {
-        if q.raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        let tokens = q.tokens();
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-
         // Open the cache (or use the injected test pool).
         let owned;
         let pool = match &self.pool {
@@ -1896,31 +1909,23 @@ impl Searchable for MailSearchProvider {
             }
         };
 
-        let envelopes = email_cache::search_envelopes(pool, &tokens).await?;
-
-        // Per-module cap (default 50, matches the aggregator's per-provider
-        // expectation; the global `--limit` truncates again after merge).
-        let envelopes = &envelopes[..envelopes.len().min(q.limit.unwrap_or(50))];
-
-        let hits = envelopes
-            .iter()
-            .map(|e| Hit {
-                module: "mail",
-                account: Some(e.account.clone()),
-                // Agent can reference the message via `mail read <uid> --folder <folder> --account <account>`.
-                id: format!("{}:{}:{}", e.account, e.folder, e.uid),
-                title: e.subject.clone(),
-                snippet: e.from_addr.clone(),
+        LocalSearch::run(pool, &SEARCH_SPEC, q, |r| {
+            let account: String = r.get("account");
+            let folder: String = r.get("folder");
+            let uid: i64 = r.get("uid");
+            let date: String = r.get("date");
+            Some(HitDraft {
+                account: Some(account.clone()),
+                // Agent can reference the message via
+                // `mail read <uid> --folder <folder> --account <account>`.
+                id: format!("{account}:{folder}:{uid}"),
+                title: r.get("subject"),
+                snippet: r.get("from_addr"),
                 url: None,
-                ts: crate::util::datetime::parse_rfc3339(&e.date),
-                kind: "mail",
-                // The envelope cache is authoritative for search (S007); the
-                // live IMAP path is only reached when the cache must refresh,
-                // and search never waits on it (F020).
-                stale: false,
+                ts: crate::util::datetime::parse_rfc3339(&date),
             })
-            .collect();
-        Ok(hits)
+        })
+        .await
     }
 }
 
