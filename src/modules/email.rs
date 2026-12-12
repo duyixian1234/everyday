@@ -2470,7 +2470,7 @@ mod tests {
     }
 
     #[test]
-    fn window_keeps_unparseable_dates_for_the_provider_to_judge() {
+    fn window_keeps_unparsable_dates_for_the_provider_to_judge() {
         let from = chrono::DateTime::parse_from_rfc3339("2026-07-08T00:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc);

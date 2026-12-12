@@ -54,7 +54,7 @@ impl TimelineProvider for MailProvider {
         let events: Vec<TimelineEvent> = entries
             .iter()
             .filter_map(|e| {
-                // No date, no event: a mail with an unparseable Date header is
+                // No date, no event: a mail with an unparsable Date header is
                 // skipped rather than stamped with the current time.
                 let timestamp = resolve_ts("mail", "date", &e.date, parse_mail_date)?;
                 let ref_id = format!("{}:{}", self.account.name, e.uid);
@@ -94,7 +94,7 @@ fn parse_mail_date(s: &str) -> Option<DateTime<Utc>> {
 /// resolved.
 ///
 /// Every adapter used to end a parse with `.unwrap_or_else(Utc::now)`, which
-/// turns an unparseable date into "this happened just now". That is not a
+/// turns an unparsable date into "this happened just now". That is not a
 /// fallback, it is wrong information: it silently reorders the timeline and
 /// makes a malformed source indistinguishable from a burst of fresh activity.
 ///
@@ -117,7 +117,7 @@ fn resolve_ts(
             source,
             field = what,
             value = raw,
-            "timeline: unparseable timestamp; skipping the event rather than \
+            "timeline: unparsable timestamp; skipping the event rather than \
              stamping it with the current time",
         );
     }
@@ -304,7 +304,7 @@ impl TimelineProvider for TodoProvider {
         let mut events = Vec::new();
         for e in &entries {
             // `created_at` is the baseline the status-change comparison below
-            // depends on, so an unparseable one skips the whole row rather than
+            // depends on, so an unparsable one skips the whole row rather than
             // emitting a `created` event with an invented time.
             let Some(created_ts) = resolve_ts("todo", "created_at", &e.created_at, parse_rfc3339)
             else {
