@@ -10,13 +10,14 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 use crate::config::{Config, MailAccount, MailModuleConfig};
 use crate::error::{AgentError, Result};
@@ -482,11 +483,72 @@ fn render_send(receipt: &MailSendReceipt) -> Result<Output> {
 
 // ============ IMAP connection ============
 
-// async-imap is built on futures' AsyncRead/AsyncWrite, while tokio-rustls
-// implements tokio's; bridge them with tokio-util compat.
-pub(crate) type ImapSession = async_imap::Session<Compat<TlsStream<TcpStream>>>;
+// async-imap is configured with `runtime-tokio` (see Cargo.toml), so it drives
+// the stream through tokio's reactor directly and we hand it the native tokio
+// TLS stream — no `tokio_util::compat` bridge. See
+// [M009](../../docs/adr/M009-imap-greeting-handshake.md).
+pub(crate) type ImapSession = async_imap::Session<TlsStream<TcpStream>>;
+
+/// Read exactly one CRLF-terminated line from `stream`, with a deadline.
+///
+/// Byte-at-a-time on purpose: the IMAP greeting must be consumed *without*
+/// swallowing bytes that belong to the next response. A bulk read would pull
+/// the tagged reply into a local buffer that async-imap never sees.
+///
+/// The read timeout matters: a server that accepts TLS but never greets would
+/// otherwise park the caller forever (the old code had no timeout anywhere on
+/// this path, so `mail list` hung with the socket ESTABLISHED and CPU at 0).
+async fn read_line_deadline(stream: &mut TlsStream<TcpStream>, what: &str) -> Result<Vec<u8>> {
+    read_line_within(stream, what, Duration::from_secs(20)).await
+}
+
+/// Generic core of [`read_line_deadline`], testable over any async reader.
+async fn read_line_within<R>(stream: &mut R, what: &str, limit: Duration) -> Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut line = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = timeout(limit, stream.read(&mut byte))
+            .await
+            .map_err(|_| {
+                AgentError::Network(format!(
+                    "imap {what}: timed out after {}s waiting for the server",
+                    limit.as_secs()
+                ))
+            })?
+            .map_err(|e| AgentError::Network(format!("imap {what}: read failed: {e}")))?;
+        if n == 0 {
+            return Err(AgentError::Network(format!(
+                "imap {what}: connection closed by server"
+            )));
+        }
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            return Ok(line);
+        }
+        if line.len() > 8192 {
+            return Err(AgentError::Network(format!(
+                "imap {what}: response line exceeded 8 KiB"
+            )));
+        }
+    }
+}
 
 /// Establish an IMAPS (implicit TLS, 993) connection and log in.
+///
+/// The server greeting is consumed *before* async-imap sees the stream. QQ Mail
+/// sends the greeting and the LOGIN reply as two separate writes; async-imap's
+/// `Client::new` does not read the greeting, and `login()` writes LOGIN first and
+/// only then reads. That write-before-read ordering loses the read readiness
+/// registration on tokio's reactor, so the second read never completes: the
+/// socket stays ESTABLISHED, CPU stays at 0, and no timeout fires because the
+/// future is never polled again. Draining the greeting first makes every
+/// subsequent operation a pure read-then-write cycle, which polls correctly.
+/// [M009](../../docs/adr/M009-imap-greeting-handshake.md)
 pub(crate) async fn imap_connect(account: &MailAccount, password: &str) -> Result<ImapSession> {
     // Install the rustls ring crypto provider (re-installing returns Err; ignore it).
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -507,14 +569,26 @@ pub(crate) async fn imap_connect(account: &MailAccount, password: &str) -> Resul
                 account.imap_port
             ))
         })?;
+    // IMAP is a request/response protocol; Nagle would add latency to every
+    // command and can also merge the greeting with a later reply.
+    let _ = tcp.set_nodelay(true);
     let server_name = rustls::pki_types::ServerName::try_from(domain.clone())
         .map_err(|e| AgentError::Network(format!("invalid imap host '{domain}': {e}")))?;
-    let tls_stream = connector
+    let mut tls_stream = connector
         .connect(server_name, tcp)
         .await
         .map_err(|e| AgentError::Network(format!("imap tls handshake: {e}")))?;
 
-    let client = async_imap::Client::new(tls_stream.compat());
+    // Drain `* OK ...` (and any untagged pre-auth banner) before the handoff.
+    let greeting = read_line_deadline(&mut tls_stream, "greeting").await?;
+    if !greeting.starts_with(b"* OK") && !greeting.starts_with(b"* PREAUTH") {
+        return Err(AgentError::Network(format!(
+            "imap greeting rejected: {}",
+            String::from_utf8_lossy(&greeting).trim()
+        )));
+    }
+
+    let client = async_imap::Client::new(tls_stream);
     let session = client
         .login(account.username.as_str(), password)
         .await
@@ -2307,5 +2381,85 @@ mod tests {
             Some("<p>hi</p>".into())
         );
         assert_eq!(find_body_by_type(&parsed, "text/plain"), None);
+    }
+    // ---- IMAP greeting handshake (M009) ----
+
+    /// The greeting reader must stop exactly at CRLF and leave any following
+    /// response on the stream.
+    ///
+    /// This is the property the fix depends on: the greeting is drained before
+    /// async-imap takes ownership, so a greedy bulk read that swallowed the
+    /// tagged LOGIN reply would strand those bytes in a buffer async-imap
+    /// never reads.
+    #[tokio::test]
+    async fn read_line_stops_at_crlf_and_leaves_the_rest() {
+        // Greeting and a second response arrive in a single write — the worst
+        // case for a line reader.
+        let data: &[u8] = b"* OK ready\r\n* 3 EXISTS\r\n";
+        let mut cursor = data;
+
+        let line = read_line_within(&mut cursor, "greeting", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(line, b"* OK ready\r\n");
+        // The remainder is untouched for the next reader.
+        assert_eq!(cursor, b"* 3 EXISTS\r\n");
+    }
+
+    /// A silent server must fail with a deadline error, not hang forever.
+    /// Regression guard for the original bug shape: the pre-fix code had no
+    /// timeout on this path, so `mail list` parked indefinitely.
+    #[tokio::test]
+    async fn read_line_times_out_on_a_silent_server() {
+        let (mut client, _server) = tokio::io::duplex(64);
+        let err = read_line_within(&mut client, "greeting", Duration::from_millis(50))
+            .await
+            .expect_err("silent server must not succeed");
+        assert_eq!(err.type_name(), "NetworkError");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected a timeout message, got: {err}"
+        );
+    }
+
+    /// EOF before CRLF is a network error, not a panic or a partial success.
+    #[tokio::test]
+    async fn read_line_reports_eof() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        use tokio::io::AsyncWriteExt;
+        server.write_all(b"* OK partial").await.unwrap();
+        drop(server);
+
+        let err = read_line_within(&mut client, "greeting", Duration::from_secs(2))
+            .await
+            .expect_err("truncated greeting must fail");
+        assert!(err.to_string().contains("closed by server"), "got: {err}");
+    }
+
+    /// An oversized line is rejected instead of growing the buffer without bound.
+    #[tokio::test]
+    async fn read_line_rejects_oversized_line() {
+        let (mut client, mut server) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = server.write_all(&vec![b'x'; 9000]).await;
+            let _ = server.flush().await;
+        });
+
+        let err = read_line_within(&mut client, "greeting", Duration::from_secs(2))
+            .await
+            .expect_err("oversized line must fail");
+        assert!(err.to_string().contains("exceeded 8 KiB"), "got: {err}");
+    }
+
+    /// The greeting guard accepts `* OK` / `* PREAUTH` and rejects others, so a
+    /// doomed stream never reaches async-imap's less legible "login failed".
+    #[test]
+    fn greeting_status_guard() {
+        let accepts = |line: &[u8]| line.starts_with(b"* OK") || line.starts_with(b"* PREAUTH");
+        assert!(accepts(b"* OK [CAPABILITY IMAP4] ready\r\n"));
+        assert!(accepts(b"* PREAUTH already\r\n"));
+        assert!(!accepts(b"* BYE go away\r\n"));
+        assert!(!accepts(b"* NO throttled\r\n"));
     }
 }

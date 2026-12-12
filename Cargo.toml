@@ -53,7 +53,14 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 
 # 邮件
-async-imap = "0.11"
+# `runtime-tokio` is required, not optional. async-imap's default feature is
+# `runtime-async-std`, which implements its IO against async-std's reactor; when
+# driven from tokio's *current_thread* runtime (our `#[tokio::main]`) a
+# readiness wakeup is lost and `login()` hangs forever — the socket is
+# ESTABLISHED, CPU stays at 0, and no timeout fires. `runtime-tokio` makes it
+# poll tokio's reactor directly, so the native tokio stream can be passed in
+# without the `tokio_util::compat` bridge. See M009.
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "pool", "builder"] }
 futures = "0.3"
 tokio-rustls = "0.26"
