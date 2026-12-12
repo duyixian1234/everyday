@@ -303,6 +303,11 @@ pub async fn get_folder_uids(pool: &SqlitePool, account: &str, folder: &str) -> 
 
 /// Delete specific envelopes by UID within one (account, folder). Returns the
 /// number of rows deleted. Used by `mail cache gc` to remove ghosts.
+///
+/// `folder` is canonicalized like every other cache entry point
+/// ([M008](../../docs/adr/M008-mail-folder-key-canonicalization.md)): the gc
+/// path passes the caller's `--folder` string while the ghosts were read under
+/// the canonical key, so binding the raw spelling here silently deletes nothing.
 pub async fn delete_envelopes_by_uids(
     pool: &SqlitePool,
     account: &str,
@@ -312,12 +317,13 @@ pub async fn delete_envelopes_by_uids(
     if uids.is_empty() {
         return Ok(0);
     }
+    let folder = canonical_folder_key(folder);
     let mut tx = pool.begin().await?;
     let mut removed = 0usize;
     for uid in uids {
         let res = sqlx::query("DELETE FROM envelopes WHERE account = ? AND folder = ? AND uid = ?")
             .bind(account)
-            .bind(folder)
+            .bind(folder.as_str())
             .bind(*uid as i64)
             .execute(&mut *tx)
             .await?;
@@ -332,6 +338,12 @@ pub async fn delete_envelopes_by_uids(
 /// `last_sync_at`. So the next incremental sync re-requests only `max_uid+1:*`
 /// instead of re-searching UIDs we just deleted. No-op-safe: creates the row if
 /// missing.
+///
+/// `folder` is canonicalized before writing, like every other cache entry
+/// point ([M008](../../docs/adr/M008-mail-folder-key-canonicalization.md)).
+/// Without it, a gc driven by a display name writes a *second* `folder_state`
+/// row for a folder that already has a canonical one — the fork M008 exists to
+/// prevent, and the reason a single folder gets fetched twice per daemon cycle.
 pub async fn advance_folder_watermark(
     pool: &SqlitePool,
     account: &str,
@@ -339,6 +351,7 @@ pub async fn advance_folder_watermark(
     uid_validity: u32,
     max_uid: u32,
 ) -> Result<()> {
+    let folder = canonical_folder_key(folder);
     let fetched_at = Utc::now().to_rfc3339();
     sqlx::query(
         "INSERT INTO folder_state (account, folder, uid_validity, max_uid, last_sync_at) \
@@ -349,7 +362,7 @@ pub async fn advance_folder_watermark(
             last_sync_at = excluded.last_sync_at",
     )
     .bind(account)
-    .bind(folder)
+    .bind(folder.as_str())
     .bind(uid_validity as i64)
     .bind(max_uid as i64)
     .bind(&fetched_at)
@@ -1356,5 +1369,55 @@ mod tests {
             2,
             "rows without a usable Message-ID are distinct messages"
         );
+    }
+
+    /// The gc path passes the caller's `--folder` spelling, which is a display
+    /// name when a human typed it, while the ghosts were read under the
+    /// canonical key. Deleting and advancing the watermark must therefore
+    /// canonicalize too — otherwise `mail cache gc --folder <display>` reports
+    /// a clean reconcile, removes nothing, and forks a second watermark row
+    /// ([M008](../../docs/adr/M008-mail-folder-key-canonicalization.md)).
+    #[tokio::test]
+    async fn gc_by_display_name_deletes_and_advances_the_canonical_row() {
+        let pool = tmp_pool().await;
+        upsert_envelopes(
+            &pool,
+            "acc",
+            RAW_FOLDER,
+            7,
+            &[sample_envelope(286, ""), sample_envelope(287, "")],
+        )
+        .await
+        .unwrap();
+
+        // Ghost reporting runs on the canonical key...
+        let local = get_folder_uids(&pool, "acc", DISPLAY_FOLDER).await.unwrap();
+        assert_eq!(local, vec![286, 287]);
+
+        // ...so the delete must land on the same rows when handed the display name.
+        let removed = delete_envelopes_by_uids(&pool, "acc", DISPLAY_FOLDER, &[287])
+            .await
+            .unwrap();
+        assert_eq!(removed, 1, "delete must resolve the display name");
+        assert_eq!(
+            get_folder_uids(&pool, "acc", RAW_FOLDER).await.unwrap(),
+            vec![286]
+        );
+
+        // ...and the post-reconcile watermark must update, not fork.
+        advance_folder_watermark(&pool, "acc", DISPLAY_FOLDER, 8, 287)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_folder_state_rows(&pool).await,
+            1,
+            "advancing by display name must not create a second watermark"
+        );
+        let state = get_folder_state(&pool, "acc", RAW_FOLDER)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.uid_validity, 8);
+        assert_eq!(state.max_uid, 287);
     }
 }
