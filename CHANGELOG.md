@@ -1,3 +1,9 @@
+## [0.20.3] - 2026-12-12
+
+### 🐛 Bug Fixes
+
+- *(mail)* Drain the IMAP greeting before login (fixes mail list hang)
+
 ## [0.20.2] - 2026-12-03
 
 ### 🐛 Bug Fixes
