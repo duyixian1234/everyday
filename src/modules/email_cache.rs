@@ -538,8 +538,15 @@ fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
     crate::util::datetime::parse_rfc3339(s)
 }
 
-/// Staleness threshold (ADR [M005](../../docs/adr/M005-staleness-auto-sync.md):
-/// hard-coded to 15 minutes, no flag / config).
+/// Staleness threshold, in seconds — the single definition shared by the mail
+/// cache and the calendar cache.
+///
+/// Hard-coded to 15 minutes and deliberately **not** exposed in config
+/// ([M005](../../docs/adr/M005-staleness-auto-sync.md): "15 minutes is
+/// hardcoded. Not exposed as a config."). [C004](../../docs/adr/C004-cal-event-cache.md)
+/// adopted the same value and discipline for `cal`; it now *references* this
+/// constant instead of declaring a second copy, so the two caches cannot drift
+/// apart.
 pub const STALENESS_THRESHOLD_SECS: i64 = 15 * 60;
 
 /// Whether a folder is stale (last_sync_at further from now than the threshold).

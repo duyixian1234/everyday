@@ -89,15 +89,24 @@ pub struct CycleResult {
 impl CycleResult {
     /// True when every *executed* action succeeded (skipped actions don't count).
     pub fn ok(&self) -> bool {
-        [
-            self.timeline.as_ref(),
-            self.mail.as_ref(),
-            self.rss.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|a| a.ok)
+        all_ok([
+            self.timeline.as_ref().map(|a| a.ok),
+            self.mail.as_ref().map(|a| a.ok),
+            self.rss.as_ref().map(|a| a.ok),
+        ])
     }
+}
+
+/// "Did every action that actually ran succeed?" — the one definition.
+///
+/// `None` means the action was skipped (filtered out by the sources whitelist)
+/// and does not count as failure; only `Some(false)` does.
+///
+/// The question was previously answered in two places with different code:
+/// [`CycleResult::ok`] here and `DaemonState::update_cycle` in `daemon::state`,
+/// which is how the state file and the cycle's own verdict could drift apart.
+pub fn all_ok(actions: [Option<bool>; 3]) -> bool {
+    actions.into_iter().flatten().all(|ok| ok)
 }
 
 fn extend_mail_errors(errors: &mut Vec<String>, folder_errors: Vec<(String, String)>) {
@@ -224,6 +233,28 @@ pub struct CycleLoopStats {
     pub cycles: u64,
 }
 
+/// Sleep for `interval`, or stop when `shutdown` fires — whichever comes first.
+///
+/// Returns `true` when the loop should continue.
+///
+/// This is the resident-loop tail shared by the sync cycle ([`run_cycles`]) and
+/// the task scheduler ([`crate::modules::task::scheduler::run_loop`]). Both had
+/// their own hand-written `tokio::select! { sleep => {}, cancelled => break }` —
+/// the kind of duplication that quietly diverges: one of the two loops had
+/// cadence tests and the other had none.
+///
+/// The wait happens **after** a pass completes, never concurrently with it, so a
+/// slow pass cannot accumulate a backlog of catch-up ticks.
+pub async fn wait_or_stop(interval: Duration, shutdown: &CancellationToken) -> bool {
+    if shutdown.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(interval) => true,
+        _ = shutdown.cancelled() => false,
+    }
+}
+
 /// Run the cycle loop with sleep-after-completion semantics.
 ///
 /// `run_one(cycle_index)` is injected so tests can substitute a counter and
@@ -244,9 +275,8 @@ where
         if opts.once {
             break;
         }
-        tokio::select! {
-            _ = tokio::time::sleep(opts.interval) => {}
-            _ = opts.shutdown.cancelled() => break,
+        if !wait_or_stop(opts.interval, &opts.shutdown).await {
+            break;
         }
     }
     CycleLoopStats { cycles }
@@ -408,5 +438,68 @@ mod tests {
 
     fn sources_include(sources: &[String], name: &str) -> bool {
         sources.is_empty() || sources.iter().any(|s| s == name)
+    }
+
+    // ---- the shared "did this cycle succeed?" rule ----
+
+    #[test]
+    fn all_ok_ignores_skipped_actions() {
+        // A source filtered out by the whitelist (`None`) is not a failure.
+        assert!(all_ok([Some(true), None, Some(true)]));
+        assert!(all_ok([None, None, None]));
+    }
+
+    #[test]
+    fn all_ok_is_false_when_any_executed_action_failed() {
+        assert!(!all_ok([Some(true), Some(false), None]));
+        assert!(!all_ok([Some(false), Some(false), Some(false)]));
+    }
+
+    #[test]
+    fn cycle_result_ok_agrees_with_all_ok() {
+        let mut result = CycleResult {
+            timeline: Some(ActionResult::timeline_ok(3)),
+            // mail skipped, rss succeeded
+            rss: Some(ActionResult::rss_ok(1)),
+            ..CycleResult::default()
+        };
+        assert!(result.ok());
+        result.mail = Some(ActionResult::failed("boom"));
+        assert!(!result.ok(), "an executed failure flips the verdict");
+    }
+
+    // ---- the shared wait-or-stop tail ----
+
+    #[tokio::test]
+    async fn wait_or_stop_returns_true_after_the_interval() {
+        let shutdown = CancellationToken::new();
+        let continued = wait_or_stop(Duration::from_millis(10), &shutdown).await;
+        assert!(continued);
+    }
+
+    #[tokio::test]
+    async fn wait_or_stop_returns_false_when_already_cancelled() {
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        // Must not wait the interval at all.
+        let started = std::time::Instant::now();
+        let continued = wait_or_stop(Duration::from_secs(3600), &shutdown).await;
+        assert!(!continued);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a pre-cancelled loop must not sleep first"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_or_stop_returns_false_when_cancelled_during_the_wait() {
+        let shutdown = CancellationToken::new();
+        let cancel = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.cancel();
+        });
+        let continued = wait_or_stop(Duration::from_secs(3600), &shutdown).await;
+        assert!(!continued);
     }
 }

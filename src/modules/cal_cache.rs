@@ -45,13 +45,15 @@ use sqlx::{Executor, Row};
 
 use crate::error::{AgentError, Result};
 
-/// Cache freshness threshold, in seconds.
+/// Cache freshness threshold, re-exported from the mail cache where it is
+/// defined once.
 ///
-/// Hardcoded at 15 minutes and deliberately **not** exposed in config —
-/// the same discipline the mail cache follows
+/// Hardcoded at 15 minutes and deliberately **not** exposed in config — the
+/// same discipline the mail cache follows
 /// ([M005](../../docs/adr/M005-staleness-auto-sync.md): "15 minutes is
-/// hardcoded. Not exposed as a config.").
-pub const STALENESS_THRESHOLD_SECS: i64 = 15 * 60;
+/// hardcoded. Not exposed as a config."),
+/// ([C004](../../docs/adr/C004-cal-event-cache.md)).
+pub use crate::modules::email_cache::STALENESS_THRESHOLD_SECS;
 
 const CREATE_CAL_EVENTS_SQL: &str = "CREATE TABLE IF NOT EXISTS cal_events (\
     account TEXT NOT NULL, \

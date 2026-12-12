@@ -236,9 +236,10 @@ pub async fn run_loop(shutdown: CancellationToken) -> Result<()> {
                 message = %error.message(),
             ),
         }
-        tokio::select! {
-            _ = tokio::time::sleep(SCHEDULER_INTERVAL) => {}
-            _ = shutdown.cancelled() => break,
+        // Shared resident-loop tail with the sync cycle (F016); the cadence and
+        // the per-pass work are what differ, not the wait-until-cancelled shape.
+        if !crate::modules::daemon::cycle::wait_or_stop(SCHEDULER_INTERVAL, &shutdown).await {
+            break;
         }
     }
     Ok(())

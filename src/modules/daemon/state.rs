@@ -94,12 +94,9 @@ impl DaemonState {
     pub fn update_cycle(&mut self, sources: DaemonSources) {
         self.last_cycle_at = Some(Utc::now());
         self.cycles += 1;
-        // ok = all executed actions succeeded (skipped sources don't count).
-        self.last_cycle_ok = Some(
-            sources.timeline.as_ref().map(|s| s.ok).unwrap_or(true)
-                && sources.mail.as_ref().map(|s| s.ok).unwrap_or(true)
-                && sources.rss.as_ref().map(|s| s.ok).unwrap_or(true),
-        );
+        // Delegates to the single definition in `cycle` so the state file and
+        // the cycle's own verdict cannot disagree.
+        self.last_cycle_ok = Some(sources.ok());
         self.sources = sources;
     }
 
@@ -117,6 +114,16 @@ impl DaemonState {
 }
 
 impl DaemonSources {
+    /// Did every source that actually ran succeed? Delegates to the single
+    /// definition in `cycle` so the state file and the cycle verdict agree.
+    pub fn ok(&self) -> bool {
+        crate::modules::daemon::cycle::all_ok([
+            self.timeline.as_ref().map(|s| s.ok),
+            self.mail.as_ref().map(|s| s.ok),
+            self.rss.as_ref().map(|s| s.ok),
+        ])
+    }
+
     /// Build from the cycle engine's `ActionResult` options.
     pub fn from_cycle(
         timeline: &Option<ActionResult>,
