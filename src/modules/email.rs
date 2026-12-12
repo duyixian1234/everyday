@@ -214,6 +214,109 @@ pub struct FolderGcResult {
     pub status: FolderGcStatus,
 }
 
+/// A read view over the envelope cache: the cache pool plus the folder set a
+/// command is scoped to, already confirmed fresh enough to answer from.
+///
+/// This exists because "open the cache → resolve folders over IMAP → decide
+/// whether to sync → sync → read" was copy-pasted verbatim into `list` and
+/// `search_cached`, and the two other readers (`timeline`, `daemon`) skipped the
+/// cache entirely and opened their own IMAP session. One account could therefore
+/// be fetched over the network three times a cycle, and the staleness threshold
+/// was restated per caller.
+///
+/// Callers now say which folders they want and whether freshness is mandatory;
+/// everything else — the ad-hoc `LIST` session, the watermark check, the pool, the
+/// concurrent sync — is this module's business
+/// ([M003](../../docs/adr/M003-envelope-cache.md) –
+/// [M005](../../docs/adr/M005-staleness-auto-sync.md)).
+struct FreshEnvelopeCache {
+    pool: sqlx::SqlitePool,
+}
+
+impl FreshEnvelopeCache {
+    /// Open the cache and make it fresh enough to answer from.
+    ///
+    /// - `folder`: only this folder (skips the `LIST` round-trip).
+    /// - `no_recursive`: only `INBOX`.
+    /// - `force_sync`: sync regardless of watermarks (`--sync`).
+    async fn opened(
+        backend: &ImapMailBackend,
+        folder: Option<&str>,
+        no_recursive: bool,
+        force_sync: bool,
+    ) -> Result<Self> {
+        let pool = email_cache::open().await?;
+        let folders = backend.resolve_target_folders(folder, no_recursive).await?;
+        backend
+            .refresh_if_stale(&pool, &folders, force_sync)
+            .await?;
+        Ok(Self { pool })
+    }
+
+    /// The cached envelopes this view covers, newest first.
+    async fn envelopes(&self, account: &str, opts: &MailListOptions) -> Result<Vec<MailEnvelope>> {
+        let query = email_cache::EnvelopeQuery {
+            folder: opts.folder.clone(),
+            unread_only: opts.unread_only,
+            since: None,
+            limit: Some(opts.limit),
+        };
+        let envelopes = email_cache::query_envelopes(&self.pool, account, &query).await?;
+        Ok(envelopes.into_iter().map(envelope_from_cached).collect())
+    }
+
+    /// Token search within this view (the `mail search --cached` path).
+    async fn search(
+        &self,
+        account: &str,
+        query: &str,
+        opts: &MailListOptions,
+    ) -> Result<Vec<MailEnvelope>> {
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let envelopes = email_cache::search_envelopes_scoped(
+            &self.pool,
+            account,
+            &tokens,
+            opts.folder.as_deref(),
+            opts.limit,
+        )
+        .await?;
+        Ok(envelopes.into_iter().map(envelope_from_cached).collect())
+    }
+}
+
+/// One cached row as the domain type the CLI renders.
+fn envelope_from_cached(e: email_cache::CachedEnvelope) -> MailEnvelope {
+    MailEnvelope {
+        uid: e.uid,
+        unread: !e.flags.contains("\\Seen"),
+        folder: decode_imap_utf7(&e.folder),
+        date: e.date,
+        from: e.from_addr,
+        subject: decode_mime_header(&e.subject),
+    }
+}
+
+/// Whether a cache-backed read must refresh before answering.
+///
+/// Pure so the rule can be tested without IMAP: a folder is stale when it has no
+/// watermark at all (never synced) or when its `last_sync_at` is older than the
+/// threshold ([M005](../../docs/adr/M005-staleness-auto-sync.md)). `force`
+/// (`--sync`) short-circuits both.
+fn needs_sync(
+    states: &[Option<email_cache::FolderState>],
+    force: bool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if force {
+        return true;
+    }
+    states.iter().any(|state| match state {
+        None => true,
+        Some(s) => email_cache::is_stale(s, now),
+    })
+}
+
 /// Options for `list` / `search`, parsed from CLI flags by `dispatch`.
 #[derive(Debug, Clone, Default)]
 pub struct MailListOptions {
@@ -605,6 +708,51 @@ impl ImapMailBackend {
         imap_connect(&self.account, &self.password).await
     }
 
+    /// Resolve the folders a read command is scoped to, over one short-lived
+    /// session (the `LIST` result is not persisted).
+    async fn resolve_target_folders(
+        &self,
+        folder: Option<&str>,
+        no_recursive: bool,
+    ) -> Result<Vec<String>> {
+        // A single-folder or INBOX-only scope needs no server round-trip at all.
+        if let Some(f) = folder {
+            return Ok(vec![f.to_string()]);
+        }
+        if no_recursive {
+            return Ok(vec!["INBOX".to_string()]);
+        }
+        let mut session = self.connect().await?;
+        let folders = list_all_folders(&mut session).await?;
+        session.logout().await.ok();
+        Ok(folders)
+    }
+
+    /// Sync the given folders when any of them is missing a watermark or is
+    /// older than the staleness threshold. `force` syncs unconditionally.
+    ///
+    /// This is the single place that decides freshness for every cache-backed
+    /// read; `list` and `search_cached` previously each carried their own copy of
+    /// the loop ([M005](../../docs/adr/M005-staleness-auto-sync.md)).
+    async fn refresh_if_stale(
+        &self,
+        cache: &sqlx::SqlitePool,
+        folders: &[String],
+        force: bool,
+    ) -> Result<()> {
+        let now = chrono::Utc::now();
+        let mut states = Vec::with_capacity(folders.len());
+        for folder in folders {
+            states.push(email_cache::get_folder_state(cache, &self.account.name, folder).await?);
+        }
+        if !needs_sync(&states, force, now) {
+            return Ok(());
+        }
+        let pool = email_pool::Pool::new(self.account.clone(), self.password.clone()).await?;
+        sync_folders_concurrent(&pool, cache, &self.account.name, folders).await?;
+        Ok(())
+    }
+
     /// Reconcile a single folder and return its prune status.
     async fn gc_one_folder(
         &self,
@@ -683,74 +831,19 @@ impl MailBackend for ImapMailBackend {
 
     /// List message summaries (recursively across all folders by default).
     ///
-    /// Implementation per ADR [M002](../../docs/adr/M002-imap-connection-pool.md)–
-    /// [M005](../../docs/adr/M005-staleness-auto-sync.md):
-    /// 1. open `mail_cache.db`.
-    /// 2. resolve target folders (one ad-hoc IMAP session to get LIST).
-    /// 3. staleness check (any folder with `last_sync_at > 15min` or no watermark
-    ///    → trigger sync).
-    /// 4. `--sync` flag forces an immediate sync.
-    /// 5. sync goes through `email_pool::Pool` (M=4) concurrently across folders,
-    ///    writing envelopes + updating watermarks.
-    /// 6. query the local `envelopes` table and return.
+    /// Served from the local envelope cache; the network is touched only to
+    /// discover folders and, when a watermark is missing or stale, to refresh
+    /// ([M003](../../docs/adr/M003-envelope-cache.md) –
+    /// [M005](../../docs/adr/M005-staleness-auto-sync.md)).
     async fn list(&self, opts: &MailListOptions) -> Result<Vec<MailEnvelope>> {
-        let account = &self.account;
-
-        // 1. open the local cache
-        let cache = email_cache::open().await?;
-
-        // 2. resolve folders (one-shot ad-hoc session; list is not persisted)
-        let mut list_session = self.connect().await?;
-        let folders =
-            resolve_folders(&mut list_session, opts.folder.as_deref(), opts.no_recursive).await?;
-        list_session.logout().await.ok();
-
-        // 3. staleness check
-        let now = chrono::Utc::now();
-        let mut needs_sync = opts.force_sync;
-        if !needs_sync {
-            for folder in &folders {
-                match email_cache::get_folder_state(&cache, &account.name, folder).await? {
-                    None => {
-                        // no watermark → first-time sync
-                        needs_sync = true;
-                        break;
-                    }
-                    Some(state) if email_cache::is_stale(&state, now) => {
-                        needs_sync = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 4. sync if needed (concurrent across folders, best-effort)
-        if needs_sync {
-            let pool = email_pool::Pool::new(account.clone(), self.password.clone()).await?;
-            sync_folders_concurrent(&pool, &cache, &account.name, &folders).await?;
-            // sessions are dropped silently when the pool drops
-        }
-
-        // 5. query local envelopes → domain rows
-        let query = email_cache::EnvelopeQuery {
-            folder: opts.folder.clone(),
-            unread_only: opts.unread_only,
-            since: None,
-            limit: Some(opts.limit),
-        };
-        let envelopes = email_cache::query_envelopes(&cache, &account.name, &query).await?;
-        Ok(envelopes
-            .into_iter()
-            .map(|e| MailEnvelope {
-                uid: e.uid,
-                unread: !e.flags.contains("\\Seen"),
-                folder: decode_imap_utf7(&e.folder),
-                date: e.date,
-                from: e.from_addr,
-                subject: decode_mime_header(&e.subject),
-            })
-            .collect())
+        let view = FreshEnvelopeCache::opened(
+            self,
+            opts.folder.as_deref(),
+            opts.no_recursive,
+            opts.force_sync,
+        )
+        .await?;
+        view.envelopes(&self.account.name, opts).await
     }
 
     /// Read a single message's full content.
@@ -833,75 +926,23 @@ impl MailBackend for ImapMailBackend {
 
     /// Local-cache search (`mail search --cached`, [M006](../../docs/adr/M006-mail-search-cached.md)).
     ///
-    /// Mirrors `list`'s cache-first model: open the cache, resolve folders
-    /// (one-shot session), staleness check (sync on stale / `--sync`), then
-    /// token-search the local `envelopes` table over `subject`/`from`/`to`.
-    /// Recognized recall divergence from IMAP `SEARCH TEXT`: the local cache
-    /// has no body/headers, so `--cached` matches subject/from/to only.
+    /// Same cache-first view as `list`, so the "stale → sync → read local"
+    /// decision is made once. Recognized recall divergence from IMAP
+    /// `SEARCH TEXT`: the local cache has no body/headers, so `--cached` matches
+    /// subject/from/to only.
     async fn search_cached(
         &self,
         query: &str,
         opts: &MailListOptions,
     ) -> Result<Vec<MailEnvelope>> {
-        let account = &self.account;
-
-        // 1. open the local cache
-        let cache = email_cache::open().await?;
-
-        // 2. resolve folders (one-shot ad-hoc session, like `list`)
-        let mut list_session = self.connect().await?;
-        let folders =
-            resolve_folders(&mut list_session, opts.folder.as_deref(), opts.no_recursive).await?;
-        list_session.logout().await.ok();
-
-        // 3. staleness check (mirror `list`)
-        let now = chrono::Utc::now();
-        let mut needs_sync = opts.force_sync;
-        if !needs_sync {
-            for folder in &folders {
-                match email_cache::get_folder_state(&cache, &account.name, folder).await? {
-                    None => {
-                        // no watermark → first-time sync
-                        needs_sync = true;
-                        break;
-                    }
-                    Some(state) if email_cache::is_stale(&state, now) => {
-                        needs_sync = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // 4. sync if needed (concurrent across folders, best-effort)
-        if needs_sync {
-            let pool = email_pool::Pool::new(account.clone(), self.password.clone()).await?;
-            sync_folders_concurrent(&pool, &cache, &account.name, &folders).await?;
-        }
-
-        // 5. tokenize + search the local cache (account-scoped)
-        let tokens: Vec<&str> = query.split_whitespace().collect();
-        let envelopes = email_cache::search_envelopes_scoped(
-            &cache,
-            &account.name,
-            &tokens,
+        let view = FreshEnvelopeCache::opened(
+            self,
             opts.folder.as_deref(),
-            opts.limit,
+            opts.no_recursive,
+            opts.force_sync,
         )
         .await?;
-
-        Ok(envelopes
-            .into_iter()
-            .map(|e| MailEnvelope {
-                uid: e.uid,
-                unread: !e.flags.contains("\\Seen"),
-                folder: decode_imap_utf7(&e.folder),
-                date: e.date,
-                from: e.from_addr,
-                subject: decode_mime_header(&e.subject),
-            })
-            .collect())
+        view.search(&self.account.name, query, opts).await
     }
 
     /// Reconcile the envelope cache against the server and prune ghosts
@@ -2250,6 +2291,58 @@ mod tests {
         assert!(!opts.no_recursive);
         assert!(!opts.force_sync);
         assert_eq!(opts.folder, None);
+    }
+
+    // ---- freshness rule (M005) ----
+    //
+    // The rule that decides "answer from cache or hit the network" used to live
+    // inline in `list` and again in `search_cached`, so it could only be tested
+    // by standing up an IMAP server. It is now a pure function.
+
+    fn folder_state(age_secs: i64, now: chrono::DateTime<chrono::Utc>) -> email_cache::FolderState {
+        email_cache::FolderState {
+            uid_validity: 1,
+            max_uid: 10,
+            last_sync_at: Some(now - chrono::Duration::seconds(age_secs)),
+        }
+    }
+
+    #[test]
+    fn fresh_watermarks_do_not_trigger_a_sync() {
+        let now = chrono::Utc::now();
+        let states = vec![Some(folder_state(60, now)), Some(folder_state(120, now))];
+        assert!(!needs_sync(&states, false, now));
+    }
+
+    #[test]
+    fn one_stale_folder_syncs_the_whole_read() {
+        let now = chrono::Utc::now();
+        let states = vec![
+            Some(folder_state(60, now)),
+            Some(folder_state(email_cache::STALENESS_THRESHOLD_SECS + 1, now)),
+        ];
+        assert!(needs_sync(&states, false, now));
+    }
+
+    #[test]
+    fn a_folder_with_no_watermark_has_never_synced() {
+        let now = chrono::Utc::now();
+        assert!(needs_sync(&[None], false, now));
+        // Even alongside fresh folders: the unseen one still forces a pull.
+        assert!(needs_sync(&[Some(folder_state(0, now)), None], false, now));
+    }
+
+    #[test]
+    fn force_sync_ignores_watermarks() {
+        let now = chrono::Utc::now();
+        assert!(needs_sync(&[Some(folder_state(0, now))], true, now));
+        assert!(needs_sync(&[], true, now), "--sync with no folders");
+    }
+
+    #[test]
+    fn no_folders_and_no_force_needs_no_sync() {
+        let now = chrono::Utc::now();
+        assert!(!needs_sync(&[], false, now));
     }
 
     #[test]
