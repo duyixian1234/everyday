@@ -234,14 +234,18 @@ pub mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// Build a fresh test pool pointed at a temp db. Returns (pool, db_path).
-    /// `pub` so the calendar module's cache-path tests reuse it.
-    pub async fn tmp_pool() -> (SqlitePool, PathBuf) {
-        let file = std::env::temp_dir().join(format!(
-            "everyday-cal-cache-test-{}.db",
-            crate::util::id::gen_id("cc")
-        ));
-        (open_at(&file).await.unwrap(), file)
+    /// A fresh in-memory pool with the schema created.
+    ///
+    /// `pub` so the calendar module's cache-path tests reuse it. In-memory rather
+    /// than a temp file: nothing here needs to survive the pool, and a file would
+    /// reintroduce the collision/leak failure mode described in
+    /// `local::open_memory_pool`'s docs.
+    pub async fn tmp_pool() -> SqlitePool {
+        let pool = crate::modules::local::open_memory_pool().await;
+        pool.execute(CREATE_CAL_EVENTS_SQL).await.unwrap();
+        pool.execute(CREATE_CAL_STATE_SQL).await.unwrap();
+        pool.execute(IX_CAL_EVENTS_ACCOUNT_SQL).await.unwrap();
+        pool
     }
 
     fn ev(uid: &str, summary: &str) -> CachedEvent {
@@ -258,7 +262,7 @@ pub mod tests {
 
     #[tokio::test]
     async fn replace_then_query_returns_rows() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc::now();
         replace_calendar(&pool, "work", "/cal/work/", &[ev("a", "晨会")], now)
             .await
@@ -268,7 +272,6 @@ pub mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].uid, "a");
         assert_eq!(rows[0].summary, "晨会");
-        std::fs::remove_file(path).ok();
     }
 
     /// The load-bearing property of snapshot replace: a rescheduled or
@@ -276,7 +279,7 @@ pub mod tests {
     /// append-only cache (mail's K1) would get wrong.
     #[tokio::test]
     async fn snapshot_replace_leaves_no_ghost_rows() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc::now();
         replace_calendar(
             &pool,
@@ -300,13 +303,12 @@ pub mod tests {
         assert_eq!(rows.len(), 1, "cancelled event must not survive");
         assert_eq!(rows[0].uid, "a");
         assert_eq!(rows[0].start, "2026-08-05 15:00", "reschedule must land");
-        std::fs::remove_file(path).ok();
     }
 
     /// Re-keying on a changed href must not duplicate: the UID is the identity.
     #[tokio::test]
     async fn same_uid_new_href_does_not_duplicate() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc::now();
         replace_calendar(&pool, "work", "/cal/work/", &[ev("a", "晨会")], now)
             .await
@@ -321,13 +323,12 @@ pub mod tests {
         let rows = query_events(&pool, "work").await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].href, "/cal/work/9999-deadbeef.ics");
-        std::fs::remove_file(path).ok();
     }
 
     /// Two calendars of one account are replaced independently.
     #[tokio::test]
     async fn replace_is_scoped_per_calendar() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc::now();
         replace_calendar(&pool, "work", "/cal/work/", &[ev("a", "晨会")], now)
             .await
@@ -346,19 +347,17 @@ pub mod tests {
         let rows = query_events(&pool, "work").await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].uid, "p");
-        std::fs::remove_file(path).ok();
     }
 
     #[tokio::test]
     async fn never_synced_is_stale() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         assert!(is_stale(&pool, "work", Utc::now()).await.unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[tokio::test]
     async fn fresh_sync_is_not_stale_and_old_sync_is() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).unwrap();
 
         replace_calendar(&pool, "work", "/cal/work/", &[ev("a", "晨会")], now)
@@ -373,14 +372,13 @@ pub mod tests {
         // Past the threshold it is stale.
         let past = now + Duration::seconds(STALENESS_THRESHOLD_SECS + 1);
         assert!(is_stale(&pool, "work", past).await.unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     /// The watermark is the **oldest** calendar's, so one stale calendar makes
     /// the whole account stale (a refresh covers all calendars anyway).
     #[tokio::test]
     async fn staleness_uses_oldest_calendar() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let t0 = Utc.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).unwrap();
         let t1 = t0 + Duration::seconds(STALENESS_THRESHOLD_SECS * 2);
 
@@ -395,12 +393,11 @@ pub mod tests {
 
         // personal is fresh, but work is stale -> the account is stale.
         assert!(is_stale(&pool, "work", t1).await.unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[tokio::test]
     async fn accounts_are_isolated() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let now = Utc::now();
         replace_calendar(&pool, "work", "/cal/work/", &[ev("a", "晨会")], now)
             .await
@@ -412,6 +409,5 @@ pub mod tests {
         assert_eq!(query_events(&pool, "work").await.unwrap().len(), 1);
         assert_eq!(query_events(&pool, "home").await.unwrap().len(), 1);
         assert_eq!(query_events(&pool, "work").await.unwrap()[0].uid, "a");
-        std::fs::remove_file(path).ok();
     }
 }

@@ -488,18 +488,16 @@ mod tests {
     use super::*;
     use crate::modules::memory::store;
 
-    /// Open a temporary memory.db for the test. Each test gets its own file
-    /// so tests don't pollute each other. The global single-instance
-    /// `~/.config/everyday/memory.db` is never touched.
+    /// Open a fresh in-memory memory.db for the test.
+    ///
+    /// The global single-instance `~/.config/everyday/memory.db` is never
+    /// touched, and neither is the filesystem: these tests exercise the SQL
+    /// primitives, which need a schema and nothing more. The higher-level action
+    /// tests live in mod.rs.
     async fn fresh_pool() -> SqlitePool {
-        let dir = std::env::temp_dir().join(format!("everyday-mem-test-{}", store::gen_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("memory.db");
-        // We can't easily swap the global path; tests that call into the
-        // action handlers will hit the global path. Instead, these tests
-        // exercise the SQL primitives directly against a temp pool. The
-        // higher-level action tests live in mod.rs.
-        store::open_at(&path).await.unwrap()
+        let pool = crate::modules::local::open_memory_pool().await;
+        store::create_schema(&pool).await.unwrap();
+        pool
     }
 
     fn assert_fact_eq(f: &MemoryFact, s: &str, p: &str, o: &str) {

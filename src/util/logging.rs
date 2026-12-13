@@ -625,7 +625,10 @@ mod tests {
 
     #[test]
     fn file_sink_appends_lines() {
-        let dir = std::env::temp_dir().join(format!("everyday-log-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "everyday-log-test-{}",
+            crate::util::id::unique_test_token()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("daemon.log");

@@ -378,19 +378,7 @@ mod tests {
     use serde_json::json;
 
     async fn tmp_pool() -> SqlitePool {
-        let file = std::env::temp_dir().join(format!(
-            "everyday-timeline-test-{}.db",
-            crate::util::id::gen_id("tl")
-        ));
-        let path = file.to_string_lossy().to_string();
-        let opts = SqliteConnectOptions::new()
-            .filename(&file)
-            .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
+        let pool = crate::modules::local::open_memory_pool().await;
         sqlx::query(CREATE_EVENTS_SQL).execute(&pool).await.unwrap();
         sqlx::query(CREATE_SYNC_STATE_SQL)
             .execute(&pool)
@@ -404,7 +392,6 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let _ = path; // keep for cleanup
         pool
     }
 

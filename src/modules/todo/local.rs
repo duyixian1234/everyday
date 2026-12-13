@@ -413,18 +413,23 @@ impl Searchable for TodoSearchProvider {
 mod tests {
     use super::*;
 
-    fn tmp_account() -> TodoAccount {
-        let file = std::env::temp_dir().join(format!("everyday-todo-test-{}.db", gen_id()));
-        TodoAccount {
+    /// A throwaway account plus the guard that removes its database.
+    ///
+    /// Bind the guard for the whole test (`let (acc, _db) = tmp_account().await;`);
+    /// dropping it deletes the file once the module's internal pools have closed.
+    async fn tmp_account() -> (TodoAccount, crate::modules::local::TestDbPath) {
+        let db = crate::modules::local::TestDbPath::new("everyday-todo-test").await;
+        let account = TodoAccount {
             name: "test".into(),
             provider: "local".into(),
-            db_path: Some(file.to_string_lossy().to_string()),
-        }
+            db_path: Some(db.as_str()),
+        };
+        (account, db)
     }
 
     #[tokio::test]
     async fn add_list_and_status_roundtrip() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         backend
             .add("写代码", Some("2026-07-15"), None)
@@ -448,24 +453,21 @@ mod tests {
             .unwrap()
             .get("status");
         assert_eq!(status, STATUS_DONE);
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn set_status_missing_id_errors() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let err = backend.set_status("ghost", STATUS_DONE).await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// Cross-module search (Phase 11): OR-of-tokens, GLOB on title, snippet
     /// carries the status, ts prefers updated_at over created_at.
     #[tokio::test]
     async fn search_for_search_matches_title_with_or() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         backend.add("Rust 重构", None, None).await.unwrap();
         backend.add("修复 cli 启动 bug", None, None).await.unwrap();
@@ -498,8 +500,6 @@ mod tests {
         let q = SearchQuery::new("   ");
         let hits = search_for_search(&acc, &q).await.unwrap();
         assert!(hits.is_empty());
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     // ---- Soft delete (R024) ----
@@ -520,7 +520,7 @@ mod tests {
     /// never exercised), so this is also the regression net for it.
     #[tokio::test]
     async fn delete_hides_from_every_read_path_but_retains_the_row() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("要删掉的", None, None).await.unwrap();
         backend.add("保留的", None, None).await.unwrap();
@@ -552,13 +552,11 @@ mod tests {
             2,
             "soft delete retains the row; a hard DELETE would leave 1"
         );
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn deleted_todo_cannot_be_modified() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("任务", None, None).await.unwrap();
         backend.delete(&added.id).await.unwrap();
@@ -568,43 +566,37 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// Deleting twice behaves like deleting a nonexistent id: the row is
     /// hidden, so it is "not found" rather than silently re-deleted.
     #[tokio::test]
     async fn deleting_twice_errors_like_a_missing_id() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("任务", None, None).await.unwrap();
         backend.delete(&added.id).await.unwrap();
 
         let err = backend.delete(&added.id).await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn delete_missing_id_errors() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let err = backend.delete("ghost").await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn delete_returns_title_for_the_event() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("带标题的任务", None, None).await.unwrap();
         let deleted = backend.delete(&added.id).await.unwrap();
         assert_eq!(deleted.title, "带标题的任务");
         assert_eq!(deleted.id, added.id);
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// Migration: a table created before `deleted_at` existed must gain the
@@ -613,7 +605,7 @@ mod tests {
     /// silently lack it.
     #[tokio::test]
     async fn legacy_table_gains_deleted_at_column() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let path = acc.db_path.clone().unwrap();
         // Build the pre-soft-delete schema by hand.
         {
@@ -647,8 +639,6 @@ mod tests {
         backend.delete("legacy").await.unwrap();
         assert!(backend.list(true).await.unwrap().is_empty());
         assert_eq!(raw_row_count(&acc).await, 1);
-
-        let _ = std::fs::remove_file(path);
     }
 
     // ---- Deletions reported to the timeline (t6) ----
@@ -657,7 +647,7 @@ mod tests {
     /// `fetch_for_timeline` hides it — that asymmetry is the whole point.
     #[tokio::test]
     async fn deletions_are_reported_though_the_row_is_hidden() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("要删的", None, None).await.unwrap();
         backend.add("留着的", None, None).await.unwrap();
@@ -685,15 +675,13 @@ mod tests {
         assert_eq!(deleted[0].id, added.id);
         assert_eq!(deleted[0].title, "要删的");
         assert!(!deleted[0].deleted_at.is_empty());
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// A deletion outside the window is not reported — the timeline pulls
     /// windows, it does not re-scan history.
     #[tokio::test]
     async fn deletions_outside_the_window_are_not_reported() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let added = backend.add("旧的", None, None).await.unwrap();
         backend.delete(&added.id).await.unwrap();
@@ -706,14 +694,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// Deleting several todos reports each one.
     #[tokio::test]
     async fn multiple_deletions_are_all_reported() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalTodoBackend::new(acc.clone());
         let a = backend.add("甲", None, None).await.unwrap();
         let b = backend.add("乙", None, None).await.unwrap();
@@ -727,7 +713,5 @@ mod tests {
         let titles: Vec<&str> = deleted.iter().map(|d| d.title.as_str()).collect();
         assert!(titles.contains(&"甲"));
         assert!(titles.contains(&"乙"));
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 }

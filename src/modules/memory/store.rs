@@ -96,6 +96,19 @@ pub async fn open() -> Result<SqlitePool> {
     open_at(&path).await
 }
 
+/// Create the memory schema (table, indexes, current-state view) on an open pool.
+///
+/// Split out of [`open_at`] so tests can build the schema on an in-memory pool
+/// without inventing a file path.
+pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(CREATE_TABLE_SQL).execute(pool).await?;
+    for ddl in CREATE_INDEX_SQLS {
+        sqlx::query(sqlx::AssertSqlSafe(*ddl)).execute(pool).await?;
+    }
+    sqlx::query(CREATE_VIEW_SQL).execute(pool).await?;
+    Ok(())
+}
+
 /// Open the memory database at an explicit path. Used by tests that point
 /// at a temp file. Always ensures schema and view exist.
 pub async fn open_at(path: &Path) -> Result<SqlitePool> {
@@ -111,13 +124,7 @@ pub async fn open_at(path: &Path) -> Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    sqlx::query(CREATE_TABLE_SQL).execute(&pool).await?;
-    for ddl in CREATE_INDEX_SQLS {
-        sqlx::query(sqlx::AssertSqlSafe(*ddl))
-            .execute(&pool)
-            .await?;
-    }
-    sqlx::query(CREATE_VIEW_SQL).execute(&pool).await?;
+    create_schema(&pool).await?;
     Ok(pool)
 }
 
@@ -172,10 +179,9 @@ mod tests {
 
     #[tokio::test]
     async fn open_at_creates_schema_and_view() {
-        let dir = std::env::temp_dir().join(format!("everyday-mem-test-{}", gen_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("memory.db");
-        let pool = open_at(&path).await.unwrap();
+        // In-memory: this asserts the DDL, so a file adds nothing but cleanup.
+        let pool = crate::modules::local::open_memory_pool().await;
+        create_schema(&pool).await.unwrap();
 
         // Table exists.
         let row: (i64,) = sqlx::query_as(
@@ -206,20 +212,14 @@ mod tests {
         .await
         .unwrap();
         assert!(row.0 >= 4, "expected at least 4 indexes, got {}", row.0);
-
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[tokio::test]
     async fn open_at_is_idempotent() {
-        // Opening twice on the same path must not error (IF NOT EXISTS).
-        let dir = std::env::temp_dir().join(format!("everyday-mem-test-{}", gen_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("memory.db");
-        let _ = open_at(&path).await.unwrap();
-        let _ = open_at(&path).await.unwrap();
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
+        // Building the schema twice on the same pool must not error
+        // (every DDL statement is IF NOT EXISTS).
+        let pool = crate::modules::local::open_memory_pool().await;
+        create_schema(&pool).await.unwrap();
+        create_schema(&pool).await.unwrap();
     }
 }

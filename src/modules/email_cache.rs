@@ -562,23 +562,12 @@ pub fn is_stale(state: &FolderState, now: DateTime<Utc>) -> bool {
     }
 }
 
-/// Test helper: build a throwaway `mail_cache.db` (temp file, schema created)
-/// and return the pool. `pub(crate)` so other modules' `#[cfg(test)]` can
-/// exercise the cache without touching the real config path.
+/// Test helper: a fresh in-memory `mail_cache` pool with the schema created.
+/// `pub(crate)` so other modules' `#[cfg(test)]` can exercise the cache without
+/// touching the real config path — or the filesystem at all.
 #[cfg(test)]
 pub(crate) async fn open_temp_pool() -> SqlitePool {
-    let file = std::env::temp_dir().join(format!(
-        "everyday-mailcache-test-{}.db",
-        crate::util::id::gen_id("mc")
-    ));
-    let opts = SqliteConnectOptions::new()
-        .filename(&file)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await
-        .unwrap();
+    let pool = crate::modules::local::open_memory_pool().await;
     sqlx::query(CREATE_ENVELOPES_SQL)
         .execute(&pool)
         .await
@@ -691,39 +680,12 @@ mod tests {
     // Use a temp-file SQLite to test transaction atomicity / UIDVALIDITY
     // invalidation / K1 ghost / flag filtering. No network needed (only SQLite + sqlx).
 
-    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-
-    /// Create a temporary mail_cache test DB (with schema) and return the pool.
+    /// A fresh in-memory pool with the schema created.
+    ///
+    /// Delegates to the module-level [`open_temp_pool`] so there is one way to
+    /// build a test cache, and no second helper to drift onto a temp file.
     async fn tmp_pool() -> SqlitePool {
-        let file = std::env::temp_dir().join(format!(
-            "everyday-mailcache-test-{}.db",
-            crate::util::id::gen_id("mc")
-        ));
-        let opts = SqliteConnectOptions::new()
-            .filename(&file)
-            .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
-        sqlx::query(CREATE_ENVELOPES_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(CREATE_FOLDER_STATE_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(IX_ENVELOPES_DATE_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(IX_ENVELOPES_FOLDER_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        pool
+        open_temp_pool().await
     }
 
     fn sample_envelope(uid: u32, flags: &str) -> CachedEnvelope {

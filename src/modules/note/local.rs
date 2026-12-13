@@ -456,14 +456,16 @@ impl Searchable for NoteSearchProvider {
 mod tests {
     use super::*;
 
-    fn tmp_account() -> NoteAccount {
-        let file = std::env::temp_dir().join(format!("everyday-note-test-{}.db", gen_id()));
-        NoteAccount {
+    /// A throwaway account plus the guard that removes its database.
+    async fn tmp_account() -> (NoteAccount, crate::modules::local::TestDbPath) {
+        let db = crate::modules::local::TestDbPath::new("everyday-note-test").await;
+        let account = NoteAccount {
             name: "test".into(),
             provider: "local".into(),
             default_page_id: None,
-            db_path: Some(file.to_string_lossy().to_string()),
-        }
+            db_path: Some(db.as_str()),
+        };
+        (account, db)
     }
 
     #[test]
@@ -473,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_append_update_read_roundtrip() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let props = vec![("类型".to_string(), "文章".to_string())];
         create(&acc, "Rust 笔记", &props).await.unwrap();
 
@@ -503,13 +505,11 @@ mod tests {
         let props = load_props(&pool, &id).await.unwrap();
         assert_eq!(props.get("类型").unwrap(), "文章");
         assert_eq!(props.get("状态").unwrap(), "已读");
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn search_matches_title() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         create(&acc, "SQLite 存储", &[]).await.unwrap();
 
         let pool = open(&acc).await.unwrap();
@@ -518,23 +518,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1);
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[tokio::test]
     async fn read_missing_note_errors() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let err = read(&acc, "ghost").await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     /// Cross-module search: matches both title and content; OR semantics
     /// over tokens (the second token matches a different row).
     #[tokio::test]
     async fn search_for_search_matches_title_and_content() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         // Note A: title contains "rust", body contains "sqlite".
         create(&acc, "Rust 笔记", &[]).await.unwrap();
         let pool = open(&acc).await.unwrap();
@@ -580,7 +577,5 @@ mod tests {
         let q = SearchQuery::new("   ");
         let hits = search_for_search(&acc, &q).await.unwrap();
         assert!(hits.is_empty());
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 }

@@ -1344,7 +1344,10 @@ url = "https://hnrss.org/frontpage"
 
     #[test]
     fn empty_file_yields_default() {
-        let tmp = std::env::temp_dir().join("everyday_empty_test.toml");
+        let tmp = std::env::temp_dir().join(format!(
+            "everyday-empty-test-{}.toml",
+            crate::util::id::unique_test_token()
+        ));
         std::fs::write(&tmp, "   \n").unwrap();
         let cfg = Config::load_from(&tmp).unwrap();
         assert!(cfg.mail.accounts.is_empty());
@@ -1353,7 +1356,10 @@ url = "https://hnrss.org/frontpage"
 
     #[test]
     fn save_and_reload_roundtrip() {
-        let tmp = std::env::temp_dir().join("everyday_roundtrip_test.toml");
+        let tmp = std::env::temp_dir().join(format!(
+            "everyday-roundtrip-test-{}.toml",
+            crate::util::id::unique_test_token()
+        ));
         let _ = std::fs::remove_file(&tmp);
         let cfg: Config = toml::from_str(SAMPLE).unwrap();
         let text = toml::to_string_pretty(&cfg).unwrap();
@@ -1531,7 +1537,10 @@ parent_page_id = "short"
 
     #[test]
     fn load_from_invalid_config_errors() {
-        let tmp = std::env::temp_dir().join("everyday_invalid_test.toml");
+        let tmp = std::env::temp_dir().join(format!(
+            "everyday-invalid-test-{}.toml",
+            crate::util::id::unique_test_token()
+        ));
         std::fs::write(
             &tmp,
             r#"

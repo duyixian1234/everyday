@@ -41,20 +41,121 @@ pub fn resolve_db_path(
 /// Open (creating if needed) the SQLite connection pool.
 ///
 /// Creates the parent directory automatically; creates the db file if absent.
+///
+/// `path` may also be a SQLite **URI** (`file:...?mode=memory&cache=shared`),
+/// which tests use to give several pools one shared in-memory database. A URI is
+/// parsed rather than handed to `.filename()`, because `.filename()` treats the
+/// whole string as a literal file name — every URI would collapse onto one
+/// on-disk file called `file:...`.
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true);
+    let raw = path.to_string_lossy();
+    let opts = if raw.starts_with("file:") {
+        use std::str::FromStr;
+        SqliteConnectOptions::from_str(&raw)
+            .map_err(|e| AgentError::Config(format!("invalid sqlite uri '{raw}': {e}")))?
+            .create_if_missing(true)
+    } else {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+    };
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(opts)
         .await?;
     Ok(pool)
+}
+
+/// Open a private in-memory SQLite pool for tests.
+///
+/// SQLite logic under test does not need a file: it needs a database. Writing a
+/// temp file made every test depend on the filesystem, and — because the names
+/// were built from `gen_id`, whose per-process sequence restarts at `001` — it
+/// made two runs on the same day collide whenever the OS recycled a PID. The
+/// second run then reopened the first run's leftovers via `create_if_missing`
+/// and asserted against accumulated rows. The cleanup was equally fragile: a
+/// `SqlitePool` that is merely dropped (rather than `close()`d) keeps the file
+/// handle alive for a moment, so `let _ = remove_file(..)` silently failed and
+/// the leftovers survived to poison the next run.
+///
+/// An in-memory database has no file, so none of that can happen. `max_connections(1)`
+/// matches production and matters here: without shared cache each pooled
+/// connection would see its *own* empty database.
+///
+/// Requires `#[cfg(test)]` callers only.
+#[cfg(test)]
+pub async fn open_memory_pool() -> SqlitePool {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().in_memory(true))
+        .await
+        .expect("open in-memory sqlite pool")
+}
+
+/// A throwaway database for the account-backed modules
+/// (`note` / `todo` / `bookmark`) — **in memory, not on disk**.
+///
+/// These tests look like they need a file: they drive a `*Backend` whose methods
+/// each open and close their own pool internally, then open a *second* pool to
+/// assert on what the first wrote. Two independent pools sharing one database is
+/// exactly what SQLite's shared-cache in-memory mode provides, so no file is
+/// required at all — verified before adopting it: a writer pool created the
+/// schema and inserted a row, closed completely, and a later reader pool still
+/// saw the row.
+///
+/// That removes the entire class of bugs this used to have:
+///
+/// - the name came from `gen_id`, whose per-process sequence restarts at `001`,
+///   so a recycled PID on the same day reproduced the same path and the next run
+///   reopened the previous run's database through `create_if_missing`, asserting
+///   against accumulated rows (observed: 4 rows where 2 were expected);
+/// - cleanup could not be made reliable, because sqlx closes connections on a
+///   background task: an in-`Drop` removal retried 20 times and still failed with
+///   `os error 32` (file in use). With no file there is nothing to clean up.
+///
+/// The struct holds the keepalive pool: shared-cache in-memory databases exist
+/// only while at least one connection is open, so without it the database would
+/// vanish when the backend's own pool closes mid-test.
+#[cfg(test)]
+pub struct TestDbPath {
+    uri: String,
+    /// Keeps the shared in-memory database alive for the test's duration.
+    _keepalive: sqlx::SqlitePool,
+}
+
+#[cfg(test)]
+impl TestDbPath {
+    /// Create a uniquely-named shared in-memory database and hold it open.
+    ///
+    /// Async because it opens the keepalive pool; call it from a `#[tokio::test]`.
+    pub async fn new(stem: &str) -> Self {
+        let uri = format!(
+            "file:{stem}-{}?mode=memory&cache=shared",
+            crate::util::id::unique_test_token()
+        );
+        let keepalive = Self::connect(&uri).await;
+        Self {
+            uri,
+            _keepalive: keepalive,
+        }
+    }
+
+    /// The connection URI, which is what the account configs store as `db_path`.
+    pub fn as_str(&self) -> String {
+        self.uri.clone()
+    }
+
+    /// Open an independent pool onto this same in-memory database.
+    async fn connect(uri: &str) -> sqlx::SqlitePool {
+        crate::modules::local::connect(std::path::Path::new(uri))
+            .await
+            .expect("open shared in-memory sqlite pool")
+    }
 }
 
 /// Parse a comma-separated tag string into a cleaned `Vec<String>`.
@@ -98,6 +199,76 @@ mod tests {
     #[test]
     fn parse_tags_none_is_empty() {
         assert!(parse_tags(None).is_empty());
+    }
+
+    /// The isolation guarantee, stated as a test.
+    ///
+    /// Two databases created here must not share state — that is the property
+    /// whose absence let a previous run's rows leak into the next one. Each
+    /// `TestDbPath` opens its own database, so a row written through one is
+    /// invisible through the other.
+    #[tokio::test]
+    async fn two_test_databases_do_not_share_rows() {
+        let first = TestDbPath::new("isolation-probe").await;
+        let second = TestDbPath::new("isolation-probe").await;
+
+        assert_ne!(
+            first.as_str(),
+            second.as_str(),
+            "each test gets its own database"
+        );
+
+        for db in [&first, &second] {
+            let pool = TestDbPath::connect(&db.as_str()).await;
+            sqlx::query("CREATE TABLE IF NOT EXISTS probe (v TEXT)")
+                .execute(&pool)
+                .await
+                .unwrap();
+            pool.close().await;
+        }
+
+        let pool = TestDbPath::connect(&first.as_str()).await;
+        sqlx::query("INSERT INTO probe (v) VALUES ('only-in-first')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        // The other database must still be empty.
+        let pool = TestDbPath::connect(&second.as_str()).await;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "databases must not share state");
+        pool.close().await;
+    }
+
+    /// A `TestDbPath` survives independent pool opens *within* itself — the
+    /// backend-then-assert pattern the account modules rely on.
+    #[tokio::test]
+    async fn a_test_database_is_visible_to_later_pools() {
+        let db = TestDbPath::new("shared-probe").await;
+
+        let writer = TestDbPath::connect(&db.as_str()).await;
+        sqlx::query("CREATE TABLE IF NOT EXISTS probe (v TEXT)")
+            .execute(&writer)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO probe (v) VALUES ('written')")
+            .execute(&writer)
+            .await
+            .unwrap();
+        // Close completely, exactly as a backend method does.
+        writer.close().await;
+
+        let reader = TestDbPath::connect(&db.as_str()).await;
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe")
+            .fetch_one(&reader)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "the keepalive pool must hold the database open");
+        reader.close().await;
     }
 
     #[test]

@@ -53,6 +53,41 @@ pub fn gen_id(prefix: &str) -> String {
     gen_id_for_day(prefix, local_day())
 }
 
+/// A path-safe token that is unique **across runs**, for test scratch files.
+///
+/// [`gen_id`] is deliberately *not* reused for this. Its format is
+/// `{prefix}{YYYYMMDD}-{pid:x}-{seq}`, and `seq` restarts at `001` in every
+/// process, so its cross-process uniqueness rests entirely on the PID. The OS
+/// recycles PIDs, so two `cargo test` runs on the same day can produce the same
+/// token — and because SQLite is opened with `create_if_missing(true)`, the
+/// second run then reopens the first run's leftover database and asserts against
+/// accumulated rows (observed: a test expecting 2 rows got 4).
+///
+/// This token adds the one ingredient that actually distinguishes runs: the
+/// wall-clock instant at first use, captured once per process. Two runs cannot
+/// start at the same nanosecond, and within a run the counter keeps every call
+/// distinct.
+///
+/// Test-only: production ids must stay human-readable ([R021](../../docs/adr/R021-date-sequence-id.md)),
+/// which is exactly why this is a separate function rather than a change to
+/// `gen_id`.
+#[cfg(test)]
+pub fn unique_test_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{n:04}", *RUN_TAG)
+}
+
+/// Wall-clock instant at first use, to distinguish one test run from another.
+#[cfg(test)]
+static RUN_TAG: std::sync::LazyLock<u128> = std::sync::LazyLock::new(|| {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+});
+
 /// Core generator with the day injected (tests pin a fixed day).
 fn gen_id_for_day(prefix: &str, day: u64) -> String {
     let mut state = STATE.lock().unwrap();

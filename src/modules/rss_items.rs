@@ -52,6 +52,15 @@ fn rss_items_db_path() -> Result<PathBuf> {
 
 /// Open the RSS items db at an explicit path (creating if needed) and ensure
 /// tables exist. Used by [`open`] and by callers that point at a test db.
+/// Create the item-cache schema on an open pool.
+///
+/// Split out of [`open_at`] so tests can build the schema on an in-memory pool.
+pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
+    pool.execute(CREATE_RSS_ITEMS_SQL).await?;
+    pool.execute(IX_RSS_ITEMS_PUB_SQL).await?;
+    Ok(())
+}
+
 pub async fn open_at(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -65,8 +74,7 @@ pub async fn open_at(path: &Path) -> Result<SqlitePool> {
         .max_connections(1)
         .connect_with(opts)
         .await?;
-    pool.execute(CREATE_RSS_ITEMS_SQL).await?;
-    pool.execute(IX_RSS_ITEMS_PUB_SQL).await?;
+    create_schema(&pool).await?;
     Ok(pool)
 }
 
@@ -303,29 +311,21 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
-    /// Build a fresh test pool pointed at a temp db. Returns
-    /// (pool, db_path) so callers can clean up.
-    async fn tmp_pool() -> (SqlitePool, std::path::PathBuf) {
-        let file = std::env::temp_dir().join(format!(
-            "everyday-rss-items-test-{}.db",
-            crate::util::id::gen_id("ri")
-        ));
-        let opts = SqliteConnectOptions::new()
-            .filename(&file)
-            .create_if_missing(true);
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(opts)
-            .await
-            .unwrap();
+    /// A fresh in-memory pool with the schema created.
+    ///
+    /// These tests pass the pool in explicitly, so nothing has to persist
+    /// between calls: an in-memory database is the whole requirement. No file
+    /// means no name to collide, no handle to leak, and no cleanup to forget.
+    async fn tmp_pool() -> SqlitePool {
+        let pool = crate::modules::local::open_memory_pool().await;
         pool.execute(CREATE_RSS_ITEMS_SQL).await.unwrap();
         pool.execute(IX_RSS_ITEMS_PUB_SQL).await.unwrap();
-        (pool, file)
+        pool
     }
 
     #[tokio::test]
     async fn upsert_then_count_returns_match() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed = RssFeed {
             name: "hn".into(),
             url: "https://example.com/feed".into(),
@@ -358,13 +358,11 @@ mod tests {
             .unwrap();
         let count: i64 = row.get("c");
         assert_eq!(count, 2);
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn upsert_replaces_existing_guid() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed = RssFeed {
             name: "hn".into(),
             url: "https://example.com/feed".into(),
@@ -402,13 +400,11 @@ mod tests {
         assert_eq!(row.get::<String, _>("title"), "new title");
         assert_eq!(row.get::<String, _>("summary"), "new summary");
         assert_eq!(row.get::<String, _>("author"), "new");
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn query_items_filters_by_feed_names_since_limit_and_orders() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed_a = RssFeed {
             name: "a".into(),
             url: "https://a/feed".into(),
@@ -500,20 +496,17 @@ mod tests {
         let rows = query_items(&pool, &["a"], None, 1).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "a-new");
-
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn query_items_empty_table_returns_empty() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         assert!(
             query_items(&pool, &["a"], None, 10)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
@@ -523,7 +516,7 @@ mod tests {
         // "…T14:00:00.5Z") is strictly after a whole-second bound of
         // 14:00:00 ("…T14:00:00Z") and must be kept — a naive string `>=`
         // comparison drops it ('Z' > '.').
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed = RssFeed {
             name: "a".into(),
             url: "https://a/feed".into(),
@@ -553,12 +546,11 @@ mod tests {
             "entry at 14:00:00.5 must survive a 14:00:00 since bound"
         );
         assert_eq!(rows[0].title, "half-second");
-        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
     async fn query_items_orders_same_second_by_fraction() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed = RssFeed {
             name: "a".into(),
             url: "https://a/feed".into(),
@@ -594,7 +586,6 @@ mod tests {
         let rows = query_items(&pool, &["a"], None, 10).await.unwrap();
         assert_eq!(rows[0].title, "fractional");
         assert_eq!(rows[1].title, "whole-second");
-        let _ = std::fs::remove_file(path);
     }
 
     /// Verify the search SQL template (the one used by `search_for_search`)
@@ -602,7 +593,7 @@ mod tests {
     /// case-insensitive via lower().
     #[tokio::test]
     async fn search_sql_template_matches_title_or_summary() {
-        let (pool, path) = tmp_pool().await;
+        let pool = tmp_pool().await;
         let feed = RssFeed {
             name: "hn".into(),
             url: "https://example.com/feed".into(),
@@ -667,7 +658,5 @@ mod tests {
         // Case-insensitive: "RUST" matches g1.
         let ids = run_query(&pool, &["RUST"]).await;
         assert_eq!(ids, vec!["g1".to_string()]);
-
-        let _ = std::fs::remove_file(path);
     }
 }

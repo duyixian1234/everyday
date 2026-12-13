@@ -240,34 +240,38 @@ pub trait RssBackend: Send + Sync {
 /// Real backend: config-file reads/writes for follow/list/unfollow; reqwest + feed-rs for digest/fetch.
 pub struct RealRssBackend {
     config: RssModuleConfig,
-    /// Item-cache db path override (tests only); `None` = default `~/.config/everyday/rss-items.db`.
-    cache_db_path: Option<std::path::PathBuf>,
+    /// Pre-opened cache pool (tests only). Lets a test hand over an in-memory
+    /// database, so the test needs no temp file and leaves nothing behind.
+    #[cfg(test)]
+    cache_pool_override: Option<sqlx::SqlitePool>,
 }
 
 impl RealRssBackend {
     pub fn new(config: RssModuleConfig) -> Self {
         Self {
             config,
-            cache_db_path: None,
+            #[cfg(test)]
+            cache_pool_override: None,
         }
     }
 
-    /// Build a backend whose item cache points at an explicit db file
-    /// (tests only — keeps unit tests off the real user config dir).
+    /// Build a backend over an already-open cache pool (tests only), so a test
+    /// can point it at an in-memory database and need no temp file.
     #[cfg(test)]
-    fn with_cache_db(config: RssModuleConfig, path: std::path::PathBuf) -> Self {
+    fn with_cache_pool(config: RssModuleConfig, pool: sqlx::SqlitePool) -> Self {
         Self {
             config,
-            cache_db_path: Some(path),
+            cache_pool_override: Some(pool),
         }
     }
 
     /// Open the item cache, honoring the test override when set.
     async fn open_cache(&self) -> Result<sqlx::SqlitePool> {
-        match &self.cache_db_path {
-            Some(p) => rss_items::open_at(p).await,
-            None => rss_items::open().await,
+        #[cfg(test)]
+        if let Some(pool) = &self.cache_pool_override {
+            return Ok(pool.clone());
         }
+        rss_items::open().await
     }
 
     /// Read the digest rows from the local item cache (`None` when the cache
@@ -1216,11 +1220,11 @@ mod tests {
     async fn real_backend_digest_serves_cache_without_network() {
         // Seed a temp item cache, then run digest against it: the cache-first
         // path must return rows with zero network (feed url never contacted).
-        let file = std::env::temp_dir().join(format!(
-            "everyday-rss-digest-test-{}.db",
-            crate::util::id::gen_id("rd")
-        ));
-        let pool = rss_items::open_at(&file).await.unwrap();
+        // In-memory cache: the test only needs a database the backend can
+        // query, not a file. This also keeps `%TEMP%` clean and makes the
+        // test independent of any leftover from a previous run.
+        let pool = crate::modules::local::open_memory_pool().await;
+        rss_items::create_schema(&pool).await.unwrap();
         let feed = RssFeed {
             name: "hn".into(),
             url: "https://example.invalid/feed".into(),
@@ -1241,10 +1245,9 @@ mod tests {
         )
         .await
         .unwrap();
-        pool.close().await;
 
         let config = RssModuleConfig { feeds: vec![feed] };
-        let backend = RealRssBackend::with_cache_db(config, file.clone());
+        let backend = RealRssBackend::with_cache_pool(config, pool.clone());
         let rows = backend
             .digest(&RssDigestOptions {
                 limit: 10,
@@ -1257,19 +1260,17 @@ mod tests {
         assert_eq!(rows[0].title, "cached title");
         assert_eq!(rows[0].summary, "cached summary");
         assert!(rows[0].published.contains("2026-07-09"));
-
-        let _ = std::fs::remove_file(file);
     }
 
     #[tokio::test]
     async fn real_backend_digest_category_resolves_to_feed_names_in_cache() {
         // `--category` under the cache path resolves to a feed-name set from
         // config, then filters the cache by those names.
-        let file = std::env::temp_dir().join(format!(
-            "everyday-rss-digest-test-{}.db",
-            crate::util::id::gen_id("rc")
-        ));
-        let pool = rss_items::open_at(&file).await.unwrap();
+        // In-memory cache: the test only needs a database the backend can
+        // query, not a file. This also keeps `%TEMP%` clean and makes the
+        // test independent of any leftover from a previous run.
+        let pool = crate::modules::local::open_memory_pool().await;
+        rss_items::create_schema(&pool).await.unwrap();
         let tech = RssFeed {
             name: "tech-feed".into(),
             url: "https://example.invalid/tech".into(),
@@ -1309,12 +1310,11 @@ mod tests {
         )
         .await
         .unwrap();
-        pool.close().await;
 
         let config = RssModuleConfig {
             feeds: vec![tech, other],
         };
-        let backend = RealRssBackend::with_cache_db(config, file.clone());
+        let backend = RealRssBackend::with_cache_pool(config, pool.clone());
         let rows = backend
             .digest(&RssDigestOptions {
                 category: Some("tech".into()),
@@ -1325,8 +1325,6 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "tech item");
-
-        let _ = std::fs::remove_file(file);
     }
 
     /// Minimal Atom sample used to parse into an Entry (author/link semantics are clearer than RSS2).

@@ -625,14 +625,15 @@ mod tests {
     /// `deleted` branch had no baseline to be written against.
     #[tokio::test]
     async fn todo_provider_emits_created_and_deleted_events() {
-        let path = std::env::temp_dir().join(format!(
-            "everyday-todo-provider-test-{}.db",
-            crate::util::id::gen_id("t")
-        ));
+        // Shared in-memory database: the backend and the provider each open
+        // their own pool, and both must see the same rows. A file would do
+        // that too, but it would also leak (sqlx closes connections on a
+        // background task, so a synchronous cleanup cannot outrun it).
+        let db = crate::modules::local::TestDbPath::new("everyday-todo-provider-test").await;
         let account = crate::config::TodoAccount {
             name: "test".into(),
             provider: "local".into(),
-            db_path: Some(path.to_string_lossy().to_string()),
+            db_path: Some(db.as_str()),
         };
 
         // Seed through the real backend so the schema/migration path runs.
@@ -673,21 +674,20 @@ mod tests {
                 .any(|e| e.ref_id == doomed.id && e.event_type != "deleted"),
             "a soft-deleted todo must not still look live"
         );
-
-        let _ = std::fs::remove_file(path);
     }
 
     /// With nothing deleted, no `deleted` event is invented.
     #[tokio::test]
     async fn todo_provider_emits_no_deleted_event_without_a_deletion() {
-        let path = std::env::temp_dir().join(format!(
-            "everyday-todo-provider-test-{}.db",
-            crate::util::id::gen_id("t")
-        ));
+        // Shared in-memory database: the backend and the provider each open
+        // their own pool, and both must see the same rows. A file would do
+        // that too, but it would also leak (sqlx closes connections on a
+        // background task, so a synchronous cleanup cannot outrun it).
+        let db = crate::modules::local::TestDbPath::new("everyday-todo-provider-test").await;
         let account = crate::config::TodoAccount {
             name: "test".into(),
             provider: "local".into(),
-            db_path: Some(path.to_string_lossy().to_string()),
+            db_path: Some(db.as_str()),
         };
         let backend = crate::modules::todo::local::LocalTodoBackend::new(account.clone());
         backend.add("正常任务", None, None).await.unwrap();
@@ -705,6 +705,5 @@ mod tests {
             events.iter().all(|e| e.event_type != "deleted"),
             "no deletion means no deleted event"
         );
-        let _ = std::fs::remove_file(path);
     }
 }

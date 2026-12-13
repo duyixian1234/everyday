@@ -306,13 +306,15 @@ impl Searchable for BookmarkSearchProvider {
 mod tests {
     use super::*;
 
-    fn tmp_account() -> BookmarkAccount {
-        let file = std::env::temp_dir().join(format!("everyday-bookmark-test-{}.db", gen_id()));
-        BookmarkAccount {
+    /// A throwaway account plus the guard that removes its database.
+    async fn tmp_account() -> (BookmarkAccount, crate::modules::local::TestDbPath) {
+        let db = crate::modules::local::TestDbPath::new("everyday-bookmark-test").await;
+        let account = BookmarkAccount {
             name: "test".into(),
             provider: "local".into(),
-            db_path: Some(file.to_string_lossy().to_string()),
-        }
+            db_path: Some(db.as_str()),
+        };
+        (account, db)
     }
 
     /// Count bookmarks under a given tag (exact match via JOIN bookmark_tags).
@@ -330,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_and_list_roundtrip() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalBookmarkBackend::new(acc.clone());
 
         backend
@@ -369,8 +371,6 @@ mod tests {
         let items = backend.list(Some("doc")).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].title, "Rust 文档");
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 
     #[test]
@@ -386,7 +386,7 @@ mod tests {
     /// semantics over tokens, LEFT JOIN keeps tag-less bookmarks visible.
     #[tokio::test]
     async fn search_for_search_matches_title_url_and_tag() {
-        let acc = tmp_account();
+        let (acc, _db) = tmp_account().await;
         let backend = LocalBookmarkBackend::new(acc.clone());
         backend
             .add(
@@ -433,7 +433,5 @@ mod tests {
         let q = SearchQuery::new("  ");
         let hits = search_for_search(&acc, &q).await.unwrap();
         assert!(hits.is_empty());
-
-        let _ = std::fs::remove_file(acc.db_path.unwrap());
     }
 }

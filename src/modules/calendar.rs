@@ -1594,7 +1594,7 @@ mod tests {
     /// The spy's pull counter is what proves the pull did or did not happen.
     #[tokio::test]
     async fn list_serves_from_cache_when_fresh() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         crate::modules::cal_cache::replace_calendar(
             &pool,
             "work",
@@ -1619,13 +1619,12 @@ mod tests {
             !spy.pulled(),
             "a fresh cache must not trigger a network pull"
         );
-        std::fs::remove_file(path).ok();
     }
 
     /// A stale cache pulls once, then serves the refreshed rows.
     #[tokio::test]
     async fn list_refreshes_when_stale() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let stale_at = Utc::now() - chrono::Duration::hours(2);
         crate::modules::cal_cache::replace_calendar(
             &pool,
@@ -1647,13 +1646,12 @@ mod tests {
         assert!(spy.pulled(), "a stale cache must trigger a pull");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].uid, "new", "the refreshed rows must be served");
-        std::fs::remove_file(path).ok();
     }
 
     /// A never-synced cache is stale by definition, so the first `list` pulls.
     #[tokio::test]
     async fn list_pulls_when_never_synced() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
 
         let (backend, spy) =
             cached_backend(&pool, vec![timeline_entry("first", "首个事件")], false);
@@ -1666,13 +1664,12 @@ mod tests {
         assert!(spy.pulled());
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].uid, "first");
-        std::fs::remove_file(path).ok();
     }
 
     /// Date filter and limit still apply on the cached path.
     #[tokio::test]
     async fn cached_list_still_filters_by_date_and_limit() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let mut early = cached_event("early", "早会");
         early.start = "2099-08-05 10:00".into();
         let mut late = cached_event("late", "晚会");
@@ -1713,13 +1710,12 @@ mod tests {
             min_date: None,
         };
         assert_eq!(backend.list(&opts_default).await.unwrap().len(), 2);
-        std::fs::remove_file(path).ok();
     }
 
     /// Default filtering drops past events even though they are cached.
     #[tokio::test]
     async fn cached_list_default_window_excludes_the_past() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let mut past = cached_event("past", "已过去");
         past.start = "2000-01-01 10:00".into();
         crate::modules::cal_cache::replace_calendar(
@@ -1741,14 +1737,13 @@ mod tests {
             backend.list(&opts).await.unwrap().is_empty(),
             "the default window is today-and-future"
         );
-        std::fs::remove_file(path).ok();
     }
 
     /// A refresh failure must not wipe the cache: `list` still serves the old
     /// snapshot rather than erroring or returning nothing.
     #[tokio::test]
     async fn list_serves_stale_cache_when_refresh_fails() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let stale_at = Utc::now() - chrono::Duration::hours(2);
         crate::modules::cal_cache::replace_calendar(
             &pool,
@@ -1770,13 +1765,12 @@ mod tests {
         assert!(spy.pulled());
         assert_eq!(events.len(), 1, "stale data beats no data");
         assert_eq!(events[0].uid, "kept");
-        std::fs::remove_file(path).ok();
     }
 
     /// The cached timeline path refreshes the same way and yields rows.
     #[tokio::test]
     async fn cached_fetch_for_timeline_returns_cached_rows() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         crate::modules::cal_cache::replace_calendar(
             &pool,
             "work",
@@ -1793,14 +1787,13 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].uid, "t1");
         assert!(!spy.pulled());
-        std::fs::remove_file(path).ok();
     }
 
     /// `search` on the cached backend goes through the shared matcher and the
     /// declared account name, with no pull when fresh.
     #[tokio::test]
     async fn cached_search_uses_matcher_and_account_name() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         crate::modules::cal_cache::replace_calendar(
             &pool,
             "work",
@@ -1818,13 +1811,12 @@ mod tests {
         assert_eq!(hits[0].id, "hit");
         assert_eq!(hits[0].account.as_deref(), Some("work"));
         assert!(!spy.pulled());
-        std::fs::remove_file(path).ok();
     }
 
     /// A fresh cache reports non-stale hits (F020).
     #[tokio::test]
     async fn fresh_cache_hits_are_not_stale() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         crate::modules::cal_cache::replace_calendar(
             &pool,
             "work",
@@ -1838,7 +1830,6 @@ mod tests {
         let (backend, _spy) = cached_backend(&pool, vec![], false);
         let hits = backend.search(&SearchQuery::new("rust")).await.unwrap();
         assert!(!hits[0].stale, "a fresh snapshot is not stale");
-        std::fs::remove_file(path).ok();
     }
 
     /// The case F020 exists for: a refresh that **fails** leaves an old
@@ -1846,7 +1837,7 @@ mod tests {
     /// cannot tell "no such event" from "the cache is behind".
     #[tokio::test]
     async fn hits_are_flagged_stale_when_refresh_fails() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let stale_at = Utc::now() - chrono::Duration::hours(2);
         crate::modules::cal_cache::replace_calendar(
             &pool,
@@ -1867,13 +1858,12 @@ mod tests {
             hits[0].stale,
             "a hit from an unrefreshed snapshot must be flagged stale"
         );
-        std::fs::remove_file(path).ok();
     }
 
     /// A successful refresh of a stale cache yields fresh hits.
     #[tokio::test]
     async fn hits_are_fresh_after_a_successful_refresh() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let stale_at = Utc::now() - chrono::Duration::hours(2);
         crate::modules::cal_cache::replace_calendar(
             &pool,
@@ -1892,20 +1882,18 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, "new");
         assert!(!hits[0].stale, "a refreshed snapshot is current");
-        std::fs::remove_file(path).ok();
     }
 
     /// A never-synced cache pulls, and the resulting hits are fresh.
     #[tokio::test]
     async fn never_synced_cache_pulls_and_reports_fresh() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let (backend, spy) = cached_backend(&pool, vec![timeline_entry("a", "Rust 聚会")], false);
         let hits = backend.search(&SearchQuery::new("rust")).await.unwrap();
 
         assert!(spy.pulled());
         assert_eq!(hits.len(), 1);
         assert!(!hits[0].stale);
-        std::fs::remove_file(path).ok();
     }
 
     /// The live backend has no cached tier, so it never claims staleness.
@@ -1930,7 +1918,7 @@ mod tests {
     /// calendar's entire cached history.
     #[tokio::test]
     async fn partial_pull_failure_does_not_wipe_the_failed_calendar() {
-        let (pool, path) = crate::modules::cal_cache::tests::tmp_pool().await;
+        let pool = crate::modules::cal_cache::tests::tmp_pool().await;
         let stale_at = Utc::now() - chrono::Duration::hours(2);
 
         // Two calendars cached; only one will come back in the refresh.
@@ -1984,7 +1972,6 @@ mod tests {
             "a calendar missing from the pull must keep its cached rows, \
              not be silently emptied; got {uids:?}"
         );
-        std::fs::remove_file(path).ok();
     }
 
     #[tokio::test]

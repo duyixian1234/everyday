@@ -78,15 +78,11 @@ impl Searchable for MemorySearchProvider {
 mod tests {
     use super::*;
 
-    /// Build a temp pool and seed it with facts to exercise the provider.
+    /// Build an in-memory pool with the memory schema, to exercise the provider.
     async fn seed_and_query() {
         use crate::modules::memory::store;
-        let dir = std::env::temp_dir().join(format!("everyday-mem-search-{}", store::gen_id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("memory.db");
-        let _ = store::open_at(&path).await.unwrap();
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
+        let pool = crate::modules::local::open_memory_pool().await;
+        store::create_schema(&pool).await.unwrap();
     }
 
     #[tokio::test]
