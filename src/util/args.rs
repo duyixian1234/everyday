@@ -7,10 +7,11 @@
 //! the string `"true"`, and a value starting with `-` needed an `--k=v` escape
 //! to survive.
 //!
-//! [`ParsedArgs::from_matches`] now reads the clap result directly (using the
-//! same [`ActionArgSpec`](crate::modules::ActionArgSpec) that built it), and
-//! [`ParsedArgs::parse`] remains for the MCP path, which receives JSON rather
-//! than argv. Both produce the same type, so a module cannot tell them apart.
+//! It is now built at the boundary by two readers, both driven by the same
+//! `ActionArgSpec` that built the clap tree: `cli::matches_to_parsed_args` reads
+//! clap's result, and `mcp::tool_registry::args_from_json` reads a tool call's
+//! JSON. Both produce this one type, so a module cannot tell them apart.
+//! See [F021](../../docs/adr/F021-parsed-args.md).
 
 use std::collections::HashMap;
 
