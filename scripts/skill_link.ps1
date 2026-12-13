@@ -9,11 +9,33 @@
 
 [CmdletBinding()]
 param(
-    [string]$Target = "$HOME/.agents/skills",
+    [string]$Target = "~/.agents/skills",
     [string]$Name = "everyday-cli"
 )
 
 $ErrorActionPreference = "Stop"
+
+# Expand `~` ourselves, once, before any path is used.
+#
+# The PowerShell *cmdlets* (Test-Path, Get-Item) expand a leading `~`, but the
+# .NET calls and `mklink` this script relies on do not. That asymmetry used to
+# surface only on the replace path: the cmdlet-based existence check found the
+# existing junction, then `[IO.Directory]::Delete('~\.agents\...')` resolved the
+# literal `~` against the *current directory* and threw, so re-running the script
+# failed while a first run succeeded. `just skill-link` hit it every time because
+# the recipe passes the default through as a literal string.
+#
+# Expanding here means every later operation sees one already-absolute path, and
+# the two kinds of API cannot disagree.
+if ($Target -eq '~') {
+    $Target = $HOME
+}
+elseif ($Target.StartsWith('~/') -or $Target.StartsWith('~\')) {
+    $Target = Join-Path $HOME $Target.Substring(2)
+}
+# Normalise separators and any remaining relative segments, but do NOT require
+# the path to exist yet (the next block creates it).
+$Target = [IO.Path]::GetFullPath($Target)
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $source = Join-Path $repoRoot "skills/$Name"

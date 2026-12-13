@@ -146,8 +146,17 @@ were promoted to ADRs instead — linked where they exist.
 - **Rust 1.97 clippy `doc_lazy_continuation` / `doc_overindented_list_items` are
   deny-by-default.** A `///` list item continued on the next line must be indented two
   spaces. rustfmt does not reflow docs, so any doc edit requires a local clippy run.
-- **`parse_simple_args` must not treat `-1` as a flag.** Single-dash tokens are always
-  values; only `--XXX` is a flag ([R005](../docs/adr/R005-parse-simple-args.md)).
+- **Argument grammar: single-dash tokens are values, only `--XXX` is a flag.** `-1` and
+  `-X` are values, never flags. Now implemented by `ParsedArgs::parse`
+  ([R005](../docs/adr/R005-parse-simple-args.md), amended by
+  [F021](../docs/adr/F021-parsed-args.md)); the old `parse_simple_args` name is gone.
+- **PowerShell expands `~` in cmdlets but not in .NET calls or `mklink`.** `Test-Path
+  -LiteralPath '~/.agents/skills'` resolves against `$HOME`, but
+  `[IO.Directory]::Delete('~/...')` resolves the literal `~` against the *current
+  directory* and throws. `scripts/skill_link.ps1` hit exactly this asymmetry: the
+  existence check found an existing junction, then the delete threw — so a first run
+  succeeded and every re-run failed, which is what `just skill-link` does. Expand `~`
+  to `$HOME` once, at the top of the script, before any path is used.
 
 ## Duplicate transitive versions (accepted, not actionable)
 
