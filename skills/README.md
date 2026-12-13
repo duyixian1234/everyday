@@ -1,6 +1,6 @@
 # everyday — Getting Started for Agent Users
 
-`everyday` is a local CLI toolkit written in Rust that acts as the "digital hands" of an AI Agent. It offers a unified command structure covering external-integration scenarios: email (IMAP/SMTP), calendar (CalDAV), RSS feeds, notes / to-dos / bookmarks (local SQLite), an aggregated **timeline** event log that unifies them, cross-module **search**, an agent **memory** notebook, **auth** credential lifecycle, **sync** via WebDAV, named no-shell **task** execution with cron scheduling, a resident **daemon**, and an **mcp** stdio server.
+`everyday` is a local CLI toolkit written in Rust that acts as the "digital hands" of an AI Agent. It offers a unified command structure covering external-integration scenarios: email (IMAP/SMTP), calendar (CalDAV), RSS feeds, notes / to-dos / bookmarks (local SQLite), an aggregated **timeline** event log that unifies them, cross-module **search**, **auth** credential lifecycle, **sync** via WebDAV, named no-shell **task** execution with cron scheduling, a resident **daemon**, and an **mcp** stdio server.
 
 ```
 everyday <module> <action> [options] [--json] [--account NAME]

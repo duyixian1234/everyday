@@ -227,15 +227,15 @@ everyday timeline today --source todo --json
 
 ### search — 跨模块统一搜索（v0.7.0 新增）
 
-一次查询跨所有模块。`everyday search` 并发扇出到每个已注册的 `Searchable` provider（note / todo / bookmark / rss / cal / mail / memory），合并命中、按时间排序后统一输出。空结果 exit 0；模块级失败以 `SearchWarning` 走 stderr（text）或结构化 `{"_warning": ...}` 行（`--json`），不中断整个查询。
+一次查询跨所有模块。`everyday search` 并发扇出到每个已注册的 `Searchable` provider（note / todo / bookmark / rss / cal / mail），合并命中、按时间排序后统一输出。空结果 exit 0；模块级失败以 `SearchWarning` 走 stderr（text）或结构化 `{"_warning": ...}` 行（`--json`），不中断整个查询。
 
 | 命令 | 描述 | 用法 |
 |------|------|------|
 | `query` | 在所有可搜索模块上跑自由文本查询 | `everyday search query "<q>" [--module a,b,c] [--since 7d] [--limit N] [--json]` |
 
-**模块范围**：`note` / `todo` / `bookmark`（本地 SQLite，GLOB 命中 title + content/url/tag），`rss`（本地条目缓存表 `~/.config/everyday/rss-items.db`，由 `rss digest` / `rss fetch` 同步写入），`cal`（本地事件缓存 `~/.config/everyday/cal-cache.db`，惰性刷新），`mail`（本地 envelope 缓存，[S007]，v0.9.0 起），`memory`（当前态视图上 subject/predicate/object 三字段 GLOB，[K003]，v0.10.0 起）。
+**模块范围**：`note` / `todo` / `bookmark`（本地 SQLite，GLOB 命中 title + content/url/tag），`rss`（本地条目缓存表 `~/.config/everyday/rss-items.db`，由 `rss digest` / `rss fetch` 同步写入），`cal`（本地事件缓存 `~/.config/everyday/cal-cache.db`，惰性刷新），`mail`（本地 envelope 缓存，[S007]，v0.9.0 起）。（`memory` 自 v0.10.0 起曾是其中之一，已于 v0.21.0 随模块移除 —— [K006](../docs/adr/K006-remove-memory-module.md)。）
 
-**查询语义**：空白切 token、多词 **OR**、大小写不敏感 GLOB 子串（`lower(col) GLOB '*token*'`）。每模块硬上限 50；全局默认 20（可由 `--limit` 覆盖）。全局 `ts desc` 排序；各模块的主时间即 `ts`（note: updated_at，todo: updated_at，bookmark: created_at，rss: published，cal: event_start，mail: envelope date，memory: created_at）。
+**查询语义**：空白切 token、多词 **OR**、大小写不敏感 GLOB 子串（`lower(col) GLOB '*token*'`）。每模块硬上限 50；全局默认 20（可由 `--limit` 覆盖）。全局 `ts desc` 排序；各模块的主时间即 `ts`（note: updated_at，todo: updated_at，bookmark: created_at，rss: published，cal: event_start，mail: envelope date）。
 
 **`stale`（逐命中字段，F020 起）**：当该命中来自**已知超过刷新阈值**的本地快照时为 `true`——目前只有 `cal` 会出现：它的缓存惰性刷新，可能提供最多旧 15 分钟的快照（刷新失败时更会直接沿用旧快照）。其余六个 provider 读的本地存储**本身就是数据源**，故恒为 `false`（见 [F020](../docs/adr/F020-hit-staleness.md)）。
 
@@ -254,72 +254,20 @@ everyday search query "rust timeline" --module note,todo --since 7d
 everyday search query "release" --limit 5
 ```
 
-### memory — Agent 结构化记忆笔记本（v0.10.0 新增）⚠️ 已冻结
+### memory — 已于 v0.21.0 移除
 
-Agent 自身的持久化、append-only 笔记本 —— 以 `(subject, predicate, object)` 三元组形式存放稳定事实，可附 `confidence` 与 `source`。三元组按版本演进：对同一 `(S, P, O)` 再次 `add` 会创建新行（旧行保留在 history 中）。软删除从当前态查询中隐藏该行，但 `history` 仍可见。存储为全局单例 SQLite 文件 `~/.config/everyday/memory.db`（无 `account` 列，不触及 `auth` 模块）。memory 作为 `Searchable` provider 自动参与 `everyday search`。
+`memory` 模块在 v0.21.0 **被删除**（[K006](../docs/adr/K006-remove-memory-module.md)），此前于 v0.19.0 冻结（[K005](../docs/adr/K005-memory-module-deprecation.md)）。
 
-> **已冻结**（[K005](../docs/adr/K005-memory-module-deprecation.md)）：本模块不再接受新功能，并排期在后续大版本中移除。现有动作行为不变、继续可用。请在移除前用 `everyday memory export` 把数据取走。
+`everyday memory <action>` 已不存在。8 个动作（`add` / `get` / `relation` /
+`list` / `delete` / `graph` / `history` / `export`）与 `memory_*` MCP tool 一并
+消失；`everyday search --module memory` 也不再是合法过滤值。
 
-| 命令 | 描述 | 用法 |
-|------|------|------|
-| `add` | 追加三元组（重复 `(S,P,O)` 会创建新版本） | `everyday memory add <S> <P> <O> [--confidence N] [--source LABEL]` |
-| `get` | 列出某 subject 当前态全部三元组 | `everyday memory get <SUBJECT>` |
-| `relation` | 列出 `(subject, predicate)` 当前态匹配的对象 | `everyday memory relation <SUBJECT> <PREDICATE>` |
-| `list` | 列出所有当前态三元组（默认上限 100） | `everyday memory list [--limit N]` |
-| `delete` | 软删除某三元组的当前态行 | `everyday memory delete <S> <P> <O>` |
-| `graph` | 从 subject 出发的前向 BFS（深度 1..=5，默认 2） | `everyday memory graph <SUBJECT> [--depth N] [--include-deleted]` |
-| `history` | 查看某三元组的全部版本（含已删除行） | `everyday memory history <S> <P> <O>` |
-| `export` | 导出**整张表**（含历史版本与软删除行）为单个 JSON 文档 | `everyday memory export` |
+**若磁盘上仍留有 `memory.db`，请务必在升级前导出** —— `export` 动作现已不存在，
+恢复只能手工用 `sqlite3` 打开。导出格式见
+[K005](../docs/adr/K005-memory-module-deprecation.md) §Scope：
+`{export_version, exported_at, count, facts[]}`。
 
-**选项说明**：
-
-| 选项 | 适用 | 描述 |
-|------|------|------|
-| `--confidence N` | `add` | 置信度，区间 `[0.0, 1.0]`，默认 `1.0` |
-| `--source LABEL` | `add` | 来源标签自由文本（如 `explicit` / `inferred`） |
-| `--limit N` | `list` | 行数上限，默认 100 |
-| `--depth N` | `graph` | 递归深度，`1..=5`，默认 2 |
-| `--include-deleted` | `graph` | 在遍历中包含软删除边 |
-
-**Subject 命名约定**（程序不强制，约定见 `../skills/everyday-cli/references/MEMORY.md`）：
-
-```
-user                       # 表示用户本人
-project-everyday           # 项目实体
-tech:rust                  # 领域前缀：技术知识
-team:backend:alice         # 层级：团队 > 子团队 > 人
-```
-
-**示例**：
-
-```bash
-# 记录用户偏好
-everyday memory add user prefers rust --confidence 0.9 --source explicit --json
-
-# 查询与用户相关的全部事实
-everyday memory get user --json
-
-# 多跳图遍历
-everyday memory graph user --depth 2
-
-# memory 自动接入 search
-everyday search query "rust" --module memory --json
-
-# 在模块被移除前把数据全部取走（无损；无需 --json）
-everyday memory export > mem-backup.json
-```
-
-**`export`** 把 `memory` 表的每一行 —— 含历史版本与软删除行 —— 导出为单个带版本的信封文档：
-
-```json
-{ "export_version": 1, "exported_at": "2026-09-16T02:39:06+00:00", "count": 1427, "facts": [ … ] }
-```
-
-它是**唯一**能一次性取出历史版本与软删除行的动作：`get` / `list` 只看到当前态，`history` 则需要你先知道确切的 `(S, P, O)`。它恒定输出 JSON（不受 `--json` 影响），因此 `> mem-backup.json` 两种情况下都能拿到合法文档。
-
-**排序按 `id`，但 `id` 顺序不是时间顺序** —— 日期序号 ID 并非字典序有序（hex 形式的 PID 段不补零，且 R021 之前的旧格式 id 自成一段）。该顺序稳定，故重复导出的 `facts` 完全一致（只有 `exported_at` 不同）。需要按时间阅读时请自行按 `created_at` 排序，或使用 `history`。
-
-空库返回 `count: 0`，不报错。**没有 `import`** —— 恢复需手工进行。
+需要长期留存的内容，用 `note`（散文）或 `timeline`（带时间戳的事件）。
 
 ### health — 模块健康检查（v0.11.0 新增）
 
@@ -350,7 +298,7 @@ auth      ok      ok
 
 ### sync — WebDAV 跨设备文件同步（v0.13.0 新增）
 
-将真实用户数据做**文件级**双向同步到 WebDAV 目录（默认坚果云 `dav.jianguoyun.com`）：4 个用户 DB（`bookmark-<账户>.db` / `note-<账户>.db` / `todo-<账户>.db` / `memory.db`）+ `config.toml`。派生缓存（mail_cache / rss-items / timeline）永不参与同步。变更检测基于内容 hash（DB 先经 `VACUUM INTO` 生成一致快照，WAL 数据不会漏）；冲突用 **Last-Write-Wins + 双端冲突副本**——败方存为 `<名字>.conflict-<UTC 时间戳>.<扩展名>`，本地与远程各留一份，任何数据都不会丢。
+将真实用户数据做**文件级**双向同步到 WebDAV 目录（默认坚果云 `dav.jianguoyun.com`）：3 个用户 DB（`bookmark-<账户>.db` / `note-<账户>.db` / `todo-<账户>.db`）+ `config.toml`。派生缓存（mail_cache / rss-items / timeline）永不参与同步。变更检测基于内容 hash（DB 先经 `VACUUM INTO` 生成一致快照，WAL 数据不会漏）；冲突用 **Last-Write-Wins + 双端冲突副本**——败方存为 `<名字>.conflict-<UTC 时间戳>.<扩展名>`，本地与远程各留一份，任何数据都不会丢。
 
 | 命令 | 描述 | 用法 |
 |------|------|------|
@@ -365,7 +313,7 @@ auth      ok      ok
 everyday auth login --module webdav --account personal
 ```
 
-**自动同步（opt-in，默认关）**：账户 `auto_sync = true` 时，写命令（`bookmark add`、`note create`、`memory add` 等）成功后返回前会做一次 best-effort 变更文件推送。失败仅输出一行警告、绝不改变命令退出码；查询路径永不触发同步（[D003](adr/D003-auto-sync-cli-boundary.md)）。
+**自动同步（opt-in，默认关）**：账户 `auto_sync = true` 时，写命令（`bookmark add`、`note create`、`todo add` 等）成功后返回前会做一次 best-effort 变更文件推送。失败仅输出一行警告、绝不改变命令退出码；查询路径永不触发同步（[D003](adr/D003-auto-sync-cli-boundary.md)）。
 
 同步状态存于 `sync-state.json`（与配置同目录，本身不参与同步）；删除它或传 `--force` 会从全量重传重建。设计：[D001](adr/D001-webdav-file-sync.md) / [D002](adr/D002-snapshot-hash-state.md) / [D003](adr/D003-auto-sync-cli-boundary.md)。
 

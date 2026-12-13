@@ -89,6 +89,6 @@ Adding a module only takes: create a file + implement the trait + register one l
 | `auth` | ✅ Fully available (v0.8.0) | login / logout / verify / list — consolidated credential lifecycle for all modules |
 | `timeline` | ✅ Fully available | unified event log: today / yesterday / week / month / sync |
 | `search` | ✅ Fully available (NEW in v0.7.0) | cross-module unified search: query all modules in one shot |
-| `memory` | ✅ Fully available (NEW in v0.10.0) | append-only `(subject, predicate, object)` triple notebook with confidence/source + graph + Searchable |
+| ~~`memory`~~ | ❌ **Removed (v0.21.0)** | was an append-only `(subject, predicate, object)` notebook; deleted per [K006](adr/K006-remove-memory-module.md) |
 | `health` | ✅ Fully available (NEW in v0.11.0) | root-level ops command: every module's local-only health check, exit 0/1 |
-| `sync` | ✅ Fully available (NEW in v0.13.0) | bidirectional WebDAV file sync: 4 user DBs + config.toml, LWW conflicts with dual copies, `--push-only` / `--pull-only` / `--force`, opt-in auto_sync |
+| `sync` | ✅ Fully available (NEW in v0.13.0) | bidirectional WebDAV file sync: 3 user DBs + config.toml, LWW conflicts with dual copies, `--push-only` / `--pull-only` / `--force`, opt-in auto_sync |

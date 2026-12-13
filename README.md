@@ -24,8 +24,8 @@ everyday timeline today --json
 # 2. Agent answers questions across every module in one query
 everyday search query "project roadmap" --json
 
-# 3. Agent records long-term facts it learned about the user
-everyday memory add user prefers rust --json
+# 3. Agent records durable notes it wants to keep
+everyday note create --title "user prefers rust" --json
 
 # 4. Agent turns decisions into tracked todos
 everyday todo add --title "prepare demo" --priority P1 --json
@@ -141,7 +141,7 @@ everyday mail list --unread --limit 10 --json
 | `auth` | credential lifecycle | `everyday auth` |
 | `timeline` | unified event timeline | `everyday timeline` |
 | `search` | cross-module unified search | `everyday search` |
-| `memory` | structured agent notebook (frozen — [K005](docs/adr/K005-memory-module-deprecation.md)) | `everyday memory` |
+| ~~`memory`~~ | removed in v0.21.0 — [K006](docs/adr/K006-remove-memory-module.md) | — |
 | `health` | module health check | `everyday health` |
 | `sync` | WebDAV file sync | `everyday sync` |
 | `mcp` | expose everyday as an MCP server | `everyday mcp` |

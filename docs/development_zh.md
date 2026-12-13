@@ -31,8 +31,7 @@ everyday/
 │       ├── SKILL.md           # Agent Skill 入口（遵循 agentskills.io 规范）
 │       └── references/
 │           ├── COMMANDS.md    # 完整命令参考（按需加载）
-│           ├── TASKS.md       # 常见任务配方（按需加载）
-│           └── MEMORY.md      # memory 语义与命名约定
+│           └── TASKS.md       # 常见任务配方（按需加载）
 ├── Cargo.toml
 ├── config.example.toml
 └── agents.md            # AI Agent 协作规范
@@ -88,7 +87,7 @@ pub trait Executor: Send + Sync {
 | `auth` | ✅ 完整可用（v0.8.0 新增） | login / logout / verify / list — 全模块统一的凭证生命周期管理 |
 | `timeline` | ✅ 完整可用 | 统一事件流：today / yesterday / week / month / sync |
 | `search` | ✅ 完整可用（v0.7.0 新增） | 跨模块统一搜索：query |
-| `memory` | ✅ 完整可用（v0.10.0 新增） | append-only `(subject, predicate, object)` 三元组笔记本 + graph + Searchable |
+| ~~`memory`~~ | ❌ **已于 v0.21.0 移除** | 原为 append-only `(subject, predicate, object)` 三元组笔记本；按 [K006](adr/K006-remove-memory-module.md) 删除 |
 | `health` | ✅ 完整可用（v0.11.0 新增） | 根级运维命令：所有模块本地健康检查，退出码 0/1 |
-| `sync` | ✅ 完整可用（v0.13.0 新增） | WebDAV 双向文件同步：4 个用户 DB + config.toml，LWW 冲突双副本，`--push-only` / `--pull-only` / `--force`，opt-in auto_sync |
+| `sync` | ✅ 完整可用（v0.13.0 新增） | WebDAV 双向文件同步：3 个用户 DB + config.toml，LWW 冲突双副本，`--push-only` / `--pull-only` / `--force`，opt-in auto_sync |
 

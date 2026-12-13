@@ -220,13 +220,13 @@ everyday timeline today --source todo --json
 
 ### search — cross-module unified search (NEW in v0.7.0)
 
-One query, all modules. A single `everyday search` call fans out concurrently to every registered `Searchable` provider (note / todo / bookmark / rss / cal / mail / memory), merges the hits into one time-ordered list, and renders them as Text or JSON. Empty results exit 0; per-module failures are surfaced as `SearchWarning` on stderr (text mode) or as a structured `{"_warning": ...}` line (`--json` mode) without aborting the whole query.
+One query, all modules. A single `everyday search` call fans out concurrently to every registered `Searchable` provider (note / todo / bookmark / rss / cal / mail), merges the hits into one time-ordered list, and renders them as Text or JSON. Empty results exit 0; per-module failures are surfaced as `SearchWarning` on stderr (text mode) or as a structured `{"_warning": ...}` line (`--json` mode) without aborting the whole query.
 
 | Command | Description | Usage |
 |------|------|------|
 | `query` | Run a free-text query across every searchable module | `everyday search query "<q>" [--module a,b,c] [--since 7d] [--limit N] [--json]` |
 
-**Module scope**: `note` / `todo` / `bookmark` (local SQLite, GLOB over title + content/url/tag), `rss` (a local item cache table at `~/.config/everyday/rss-items.db` populated by `rss digest` / `rss fetch`), `cal` (local event cache at `~/.config/everyday/cal-cache.db`, refreshed lazily), `mail` (local envelope cache via [S007], since v0.9.0), `memory` (current-state view GLOB over subject/predicate/object, since v0.10.0).
+**Module scope**: `note` / `todo` / `bookmark` (local SQLite, GLOB over title + content/url/tag), `rss` (a local item cache table at `~/.config/everyday/rss-items.db` populated by `rss digest` / `rss fetch`), `cal` (local event cache at `~/.config/everyday/cal-cache.db`, refreshed lazily), `mail` (local envelope cache via [S007], since v0.9.0). (`memory` was a member from v0.10.0 until it was removed in v0.21.0 — [K006](../docs/adr/K006-remove-memory-module.md).)
 
 **Query semantics**: whitespace-tokenized, OR over tokens, case-insensitive GLOB substring (`lower(col) GLOB '*token*'`). Per-module hard cap = 50; global cap = 20 (default). `ts desc` ordering; each module's primary time is its `ts` (note: updated_at; todo: updated_at; bookmark: created_at; rss: published; cal: event start).
 
@@ -255,71 +255,23 @@ everyday search query "release" --limit 5
 
 See `CONTEXT.md` + `adr/0001`–`0009` for the full design rationale.
 
-### memory — structured agent notebook (NEW in v0.10.0) ⚠️ frozen
+### memory — removed in v0.21.0
 
-A persistent, append-only notebook for the agent itself — store stable facts as `(subject, predicate, object)` triples with optional `confidence` and `source`. Triples are versioned: re-adding the same `(S, P, O)` creates a new row (the previous one is preserved in history). Soft delete hides rows from current-state queries but keeps them in `history`. Storage is a single global SQLite file at `~/.config/everyday/memory.db` (no `account`, no `auth` module touch). Memory participates in `everyday search` as a `Searchable` provider over the current-state view.
+The `memory` module was **removed** in v0.21.0 ([K006](../docs/adr/K006-remove-memory-module.md)),
+after being frozen in v0.19.0 ([K005](../docs/adr/K005-memory-module-deprecation.md)).
 
-> **Frozen** ([K005](../docs/adr/K005-memory-module-deprecation.md)): the module takes no new features and is scheduled for removal in a later major version. Existing actions keep working unchanged. Use `everyday memory export` to take your data out before it goes.
+`everyday memory <action>` no longer exists. The eight actions (`add` / `get` /
+`relation` / `list` / `delete` / `graph` / `history` / `export`) and the
+`memory_*` MCP tools are gone; `everyday search --module memory` is no longer a
+valid filter value.
 
-| Command | Description | Usage |
-|------|------|------|
-| `add` | Append a triple (creates a new version if `(S,P,O)` already exists) | `everyday memory add <S> <P> <O> [--confidence N] [--source LABEL]` |
-| `get` | List current-state triples for a subject | `everyday memory get <SUBJECT>` |
-| `relation` | List current-state triples matching `(subject, predicate)` | `everyday memory relation <SUBJECT> <PREDICATE>` |
-| `list` | List all current-state triples (capped at 100) | `everyday memory list [--limit N]` |
-| `delete` | Soft-delete the current-state row of a triple | `everyday memory delete <S> <P> <O>` |
-| `graph` | Forward BFS from a subject (depth 1..=5, default 2) | `everyday memory graph <SUBJECT> [--depth N] [--include-deleted]` |
-| `history` | Show all versions of a triple (including deleted rows) | `everyday memory history <S> <P> <O>` |
-| `export` | Dump the **whole table** (incl. superseded versions + soft-deleted rows) as one JSON document | `everyday memory export` |
+**If a `memory.db` still exists on disk**, export it *before* upgrading — the
+`export` action is gone now, so recovery means opening the file with `sqlite3`
+by hand. The dump format is documented in
+[K005](../docs/adr/K005-memory-module-deprecation.md) §Scope:
+`{export_version, exported_at, count, facts[]}`.
 
-**Option details**:
-
-| Option | Applies to | Description |
-|------|----------|------|
-| `--confidence N` | `add` | Confidence in `[0.0, 1.0]` (default `1.0`) |
-| `--source LABEL` | `add` | Free-text provenance label (e.g. `explicit`, `inferred`) |
-| `--limit N` | `list` | Cap row count, default 100 |
-| `--depth N` | `graph` | Recursion depth in `1..=5`, default 2 |
-| `--include-deleted` | `graph` | Include soft-deleted edges in the traversal |
-
-**Subject naming convention** (program does not enforce; documented in `../skills/everyday-cli/references/MEMORY.md`):
-
-```
-user                       # bare subject for the human user
-project-everyday           # project entity
-tech:rust                  # domain-prefixed: technology knowledge
-team:backend:alice         # hierarchical: team > sub-team > person
-```
-
-**Example**:
-```bash
-# Record what the user prefers
-everyday memory add user prefers rust --confidence 0.9 --source explicit --json
-
-# Look up everything we know about the user
-everyday memory get user --json
-
-# Multi-hop traversal
-everyday memory graph user --depth 2
-
-# Memory facts join `everyday search` automatically
-everyday search query "rust" --module memory --json
-
-# Take everything out before the module is removed (lossless; no --json needed)
-everyday memory export > mem-backup.json
-```
-
-**`export`** dumps every row of the `memory` table — superseded versions and soft-deleted rows included — as a single versioned document:
-
-```json
-{ "export_version": 1, "exported_at": "2026-09-16T02:39:06+00:00", "count": 1427, "facts": [ … ] }
-```
-
-It is the only action that surfaces superseded versions and soft-deleted rows in one shot: `get`/`list` see current state only, and `history` needs the exact `(S, P, O)` up front. It always emits JSON (ignoring `--json`), so `> mem-backup.json` yields a valid document either way.
-
-**Ordering is by `id`, which is NOT chronological** — date-sequence ids don't sort lexicographically (unpadded hex PID segment, plus a separate block of pre-R021 legacy ids). The order is stable, so repeated exports return identical `facts` (only `exported_at` differs). To read facts in time order, sort on `created_at` yourself or use `history`.
-
-An empty database returns `count: 0`, not an error. There is **no `import`** — recovery is manual.
+For durable notes, use `note` (prose) or `timeline` (timestamped events).
 
 ### health — module health check (NEW in v0.11.0)
 
@@ -350,7 +302,7 @@ Implemented as part of the lifecycle hooks in [F012](adr/F012-architecture-deepe
 
 ### sync — cross-device file sync via WebDAV (NEW in v0.13.0)
 
-Bidirectional, **file-level** sync of your real user data to a WebDAV directory (default: Jianguoyun `dav.jianguoyun.com`): the four user DBs (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db` / `memory.db`) plus `config.toml`. Derived caches (mail_cache / rss-items / timeline) are never synced. Changes are detected by content hash (DBs are snapshotted via `VACUUM INTO` first, so WAL data is included); conflicts are resolved by **Last-Write-Wins with a dual conflict copy** — the loser is kept as `<name>.conflict-<UTC ts>.<ext>` both locally and on the remote, so nothing is ever lost.
+Bidirectional, **file-level** sync of your real user data to a WebDAV directory (default: Jianguoyun `dav.jianguoyun.com`): the three user DBs (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db`) plus `config.toml`. Derived caches (mail_cache / rss-items / timeline) are never synced. Changes are detected by content hash (DBs are snapshotted via `VACUUM INTO` first, so WAL data is included); conflicts are resolved by **Last-Write-Wins with a dual conflict copy** — the loser is kept as `<name>.conflict-<UTC ts>.<ext>` both locally and on the remote, so nothing is ever lost.
 
 | Command | Description | Usage |
 |------|------|------|
@@ -365,7 +317,7 @@ Bidirectional, **file-level** sync of your real user data to a WebDAV directory 
 everyday auth login --module webdav --account personal
 ```
 
-**Auto-sync (opt-in, default off)**: with `auto_sync = true` on an account, a successful write command (`bookmark add`, `note create`, `memory add`, ...) does a best-effort push of the changed files before returning. Failures only print a warning line and never change the command's exit code; query paths never trigger sync ([D003](adr/D003-auto-sync-cli-boundary.md)).
+**Auto-sync (opt-in, default off)**: with `auto_sync = true` on an account, a successful write command (`bookmark add`, `note create`, `todo add`, ...) does a best-effort push of the changed files before returning. Failures only print a warning line and never change the command's exit code; query paths never trigger sync ([D003](adr/D003-auto-sync-cli-boundary.md)).
 
 Sync state lives in `sync-state.json` next to the config (not synced itself); deleting it or passing `--force` rebuilds it from a full re-upload. Design: [D001](adr/D001-webdav-file-sync.md) / [D002](adr/D002-snapshot-hash-state.md) / [D003](adr/D003-auto-sync-cli-boundary.md).
 
