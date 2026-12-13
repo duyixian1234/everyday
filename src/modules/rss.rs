@@ -159,10 +159,6 @@ impl EntryView {
     ///
     /// `summary` here keeps the historical 200-char-plus-ellipsis form, which
     /// differs from [`summary_for_row`]'s ellipsis-free form.
-    ///
-    /// The id fallback is `link`, **not** [`Self::cache_guid`]'s
-    /// `{feed}::{link}` — a known divergence between the two stores for entries
-    /// with no feed-supplied id, left intact here on purpose.
     pub fn to_timeline(&self, feed_name: &str, feed_url: &str) -> RssTimelineEntry {
         let summary = if self.summary.chars().count() > 200 {
             format!(
@@ -180,25 +176,43 @@ impl EntryView {
             link: self.link.clone(),
             author: self.author.clone(),
             published: self.published,
-            guid: if !self.entry_id.is_empty() {
-                self.entry_id.clone()
-            } else if !self.link.is_empty() {
-                self.link.clone()
-            } else {
-                String::new()
-            },
+            guid: self.identity(feed_name),
         }
     }
 
-    /// The cache's natural key: the feed-supplied id, else `{feed}::{link}`.
-    fn cache_guid(&self, feed_name: &str) -> String {
-        if !self.entry_id.is_empty() {
-            self.entry_id.clone()
-        } else {
-            // Feed_name-scoped so the natural key stays stable across re-fetches
-            // and two feeds carrying the same link stay distinct rows.
-            format!("{feed_name}::{}", self.link)
+    /// The stable identity of this entry, shared by both stores.
+    ///
+    /// `feed_rs` always populates `Entry::id`, but it may do so with a **fresh
+    /// random UUID on every parse** — which happens exactly when the entry has
+    /// neither a feed-supplied id nor a link to hash. Using that value as a key
+    /// makes the same article a new row on every sync (a new `rss-items.db` row
+    /// and a new timeline `ref_id`). The signature of that case is: id present,
+    /// link empty.
+    ///
+    /// So the identity is:
+    /// - the feed-supplied id, when the entry has any link at all
+    ///   (`feed_rs` derived it deterministically);
+    /// - otherwise a digest of the entry's own content, scoped to the feed so
+    ///   two feeds publishing identical text stay distinct.
+    fn identity(&self, feed_name: &str) -> String {
+        if !self.link.is_empty() {
+            return self.entry_id.clone();
         }
+        // No link ⇒ `feed_rs`'s id is a random UUID and cannot be a key.
+        // Hash what the entry actually says, so re-fetching reproduces it.
+        format!(
+            "{feed_name}::{}",
+            crate::modules::sync::snapshot::sha256_bytes(
+                format!("{}\u{1f}{}\u{1f}{}", self.title, self.summary, self.author).as_bytes()
+            )
+        )
+    }
+
+    /// The cache's natural key: the same [`Self::identity`] as the timeline, so
+    /// a hit in `rss-items.db` and an event in `timeline.db` for one article
+    /// carry one id.
+    fn cache_guid(&self, feed_name: &str) -> String {
+        self.identity(feed_name)
     }
 }
 
@@ -1677,13 +1691,6 @@ mod tests {
     }
 
     /// The three projections of one entry, pinned exactly as they behave today.
-    ///
-    /// This is the *behaviour-preserving* half of the EntryView consolidation.
-    /// Note what it does **not** assert: `feed_rs` synthesises an id for every
-    /// entry, so the `{feed}::{link}` / bare-`link` fallbacks in `cache_guid`
-    /// and `to_timeline` are unreachable in practice. Their divergence is real
-    /// code but not reachable behaviour — see the measurement in
-    /// `feed_rs_synthesises_an_id_so_the_link_fallback_is_dead`.
     #[test]
     fn entry_view_projections_pin_current_behaviour() {
         let feed = feed_rs::parser::parse(SAMPLE_RSS.as_bytes()).expect("parse sample rss");
@@ -1710,12 +1717,54 @@ mod tests {
     /// It copies a feed-supplied id when there is one; otherwise it hashes the
     /// link; and when there is **neither** an id nor a link it falls back to a
     /// fresh random UUID on *every parse*. That last case is unreproducible
-    /// across syncs, which is the real defect this consolidation surfaced — the
-    /// `is_empty()` fallbacks in the projection cannot fire, so they protect
-    /// nothing, while the random-UUID case they were written to handle still
-    /// breaks.
+    /// across syncs, which is the defect `EntryView::identity` routes around.
     #[test]
     fn feed_rs_synthesises_an_id_so_the_link_fallback_is_dead() {
+        let xml = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>No id no link</title><summary>body</summary></entry></feed>"#;
+        let parse = || feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let first = EntryView::from_entry(&parse().entries[0]);
+        let second = EntryView::from_entry(&parse().entries[0]);
+
+        // feed-rs itself is still unstable here — that is what we route around.
+        assert_ne!(
+            parse().entries[0].id,
+            parse().entries[0].id,
+            "precondition: feed-rs mints a random UUID for this entry"
+        );
+
+        assert_eq!(
+            first.identity("hn"),
+            second.identity("hn"),
+            "the derived id must survive a re-parse"
+        );
+        // Both stores agree, which they did not before.
+        assert_eq!(first.to_cache("hn").guid, first.to_timeline("hn", "u").guid);
+        // Feed-scoped, so two feeds carrying the same text stay distinct.
+        assert_ne!(first.identity("hn"), first.identity("other"));
+        assert!(
+            first.identity("hn").starts_with("hn::"),
+            "the derived id is namespaced by feed"
+        );
+    }
+
+    /// Entries that do have a link keep using feed-rs's deterministic id, so
+    /// existing cache rows and timeline events keep their keys.
+    #[test]
+    fn linked_entries_keep_feed_rs_id() {
+        let xml = r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>A</title><link href="http://e.com/1"/></entry></feed>"#;
+        let feed = feed_rs::parser::parse(xml.as_bytes()).unwrap();
+        let expected = feed.entries[0].id.clone();
+        let view = EntryView::from_entry(&feed.entries[0]);
+        assert_eq!(view.identity("hn"), expected);
+        assert_eq!(view.to_cache("hn").guid, expected);
+        assert_eq!(view.to_timeline("hn", "u").guid, expected);
+    }
+    /// Measurement, not an assumption: `feed_rs` never leaves `Entry::id` empty.
+    ///
+    /// See `idless_and_linkless_entries_get_a_reproducible_id` for what that
+    /// means for entries with neither an id nor a link.
+    #[test]
+    fn feed_rs_id_kinds_and_their_stability() {
         let cases = [
             // (label, xml, expects_stable_id)
             (
