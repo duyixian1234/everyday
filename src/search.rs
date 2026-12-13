@@ -87,7 +87,7 @@ pub struct Hit {
     /// refresh threshold ([F020](../docs/adr/F020-hit-staleness.md)).
     ///
     /// `false` for providers whose local store **is** the source of truth
-    /// (note / todo / bookmark / rss / mail / memory) and for `cal` hits served
+    /// (note / todo / bookmark / rss / mail) and for `cal` hits served
     /// from a fresh cache. Note this is about the **snapshot**, not the entity's
     /// own age: an event that started an hour ago is not stale if the cache that
     /// produced it is current.

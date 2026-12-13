@@ -1,7 +1,7 @@
 //! The `~/.config/everyday` data directory and the SQLite pools that live in it.
 //!
 //! Every persistent store the CLI owns — `config.toml`, `timeline.db`,
-//! `mail_cache.db`, `cal-cache.db`, `rss-items.db`, `memory.db`, `task.db`, the
+//! `mail_cache.db`, `cal-cache.db`, `rss-items.db`, `task.db`, the
 //! per-account `note-*` / `todo-*` / `bookmark-*.db` files, and the two JSON
 //! state files — sits in one directory. That location used to be spelled out at
 //! each call site (`dirs::config_dir() … .join("everyday")`), ten times over,

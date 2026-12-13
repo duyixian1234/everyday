@@ -31,7 +31,7 @@ const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS todos (\
 /// Read paths query this instead of the base table, so a forgotten guard cannot
 /// leak a deleted row. Writes still need their own `deleted_at IS NULL`
 /// condition (a view cannot protect an UPDATE), but reads are the leak-prone
-/// majority and are now structurally safe. Same shape as `memory`'s
+/// majority and are now structurally safe. (`memory` used the same shape
 /// `current_state_view` ([R024](../../../docs/adr/R024-local-provider-soft-delete.md)).
 const CREATE_VIEW_SQL: &str = "CREATE VIEW IF NOT EXISTS active_todos AS \
     SELECT id, title, status, due, priority, created_at, updated_at \
@@ -45,7 +45,7 @@ async fn open(account: &TodoAccount) -> Result<sqlx::SqlitePool> {
     sqlx::query(CREATE_SQL).execute(&pool).await?;
     // Migrations: older tables lack these columns; add them idempotently.
     // `deleted_at` is added here rather than only in CREATE TABLE so existing
-    // databases gain it — `memory/store.rs` skips this and its old DBs
+    // databases gain it — the deleted `memory/store.rs` skipped this, so its old DBs
     // therefore never got the column.
     add_column_if_missing(&pool, "updated_at", "TEXT NOT NULL DEFAULT ''").await?;
     add_column_if_missing(&pool, "deleted_at", "TEXT").await?;
@@ -577,7 +577,7 @@ mod tests {
     }
 
     /// Migration: a table created before `deleted_at` existed must gain the
-    /// column on open. `memory/store.rs` is the counter-example — it declares
+    /// column on open. (The deleted `memory/store.rs` was the counter-example — it declared
     /// the column only in CREATE TABLE and never migrates, so old databases
     /// silently lack it.
     #[tokio::test]
