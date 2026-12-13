@@ -5,12 +5,11 @@
 //! credentials; the tables are created lazily on first use. The Notion provider was
 //! removed in v0.13.0 ([R019](../../../docs/adr/R019-remove-notion-provider.md)).
 
-use async_trait::async_trait;
 use sqlx::Row;
 
 use crate::config::BookmarkAccount;
 use crate::error::Result;
-use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkBackend, BookmarkItem};
+use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkItem};
 use crate::modules::local::{connect, resolve_db_path};
 use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
@@ -51,12 +50,9 @@ impl LocalBookmarkBackend {
     pub fn new(account: BookmarkAccount) -> Self {
         Self { account }
     }
-}
 
-#[async_trait]
-impl BookmarkBackend for LocalBookmarkBackend {
     /// `add --url U --title T [--tags a,b]` (local): collect a bookmark.
-    async fn add(&self, url: &str, title: &str, tags: &[String]) -> Result<BookmarkAdded> {
+    pub async fn add(&self, url: &str, title: &str, tags: &[String]) -> Result<BookmarkAdded> {
         let pool = open(&self.account).await?;
         let id = gen_id();
         let created_at = chrono::Utc::now().to_rfc3339();
@@ -86,7 +82,7 @@ impl BookmarkBackend for LocalBookmarkBackend {
     }
 
     /// `list [--tag TAG]` (local): list bookmarks, optionally filtered by tag.
-    async fn list(&self, tag: Option<&str>) -> Result<Vec<BookmarkItem>> {
+    pub async fn list(&self, tag: Option<&str>) -> Result<Vec<BookmarkItem>> {
         let pool = open(&self.account).await?;
 
         // Base query: JOIN bookmark_tags when filtering by tag, otherwise take all.
@@ -121,7 +117,7 @@ impl BookmarkBackend for LocalBookmarkBackend {
     ///
     /// Shares [`search_for_search`]'s predicate so the module action and the
     /// cross-module `everyday search` can never disagree.
-    async fn search(&self, query: &str, limit: Option<usize>) -> Result<Vec<BookmarkItem>> {
+    pub async fn search(&self, query: &str, limit: Option<usize>) -> Result<Vec<BookmarkItem>> {
         let mut q = SearchQuery::new(query);
         q.limit = limit;
         let hits = search_for_search(&self.account, &q).await?;

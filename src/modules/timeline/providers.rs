@@ -489,7 +489,6 @@ pub fn filter_providers(
 mod tests {
     use super::*;
     use crate::config::RssConfig;
-    use crate::modules::todo::backend::TodoBackend;
 
     // ---- timestamp parsers ----
 

@@ -1,10 +1,10 @@
 //! `todo` module: todo task management, local SQLite only
 //! (Notion provider removed in v0.13.0 — [R019](../../../docs/adr/R019-remove-notion-provider.md)).
 //!
-//! Action dispatch is dependency-inverted: `execute` resolves the account, builds a
-//! `Box<dyn TodoBackend>` via [`for_account`], calls the corresponding trait method, and
-//! renders the returned domain struct ([R016](../../../docs/adr/R016-action-backend-di.md)
-//! / [R018](../../../docs/adr/R018-backend-domain-mocks.md)).
+//! Action dispatch reaches the local SQLite backend directly and renders the
+//! returned domain struct. The [`TodoBackend`] trait this used to go through was
+//! dropped once it had a single adapter
+//! ([R025](../../../docs/adr/R025-drop-action-backend-trait.md)).
 //!
 //! Commands (actions):
 //! - `list`     lists open tasks (by Due ascending); `--all` lists every task
@@ -23,9 +23,9 @@ use std::collections::HashMap;
 use crate::config::TodoModuleConfig;
 use crate::error::{AgentError, Result};
 use crate::modules::todo::backend::{
-    STATUS_DONE, STATUS_IN_PROGRESS, TodoAdded, TodoBackend, TodoDeleted, TodoItem, TodoStatusSet,
-    for_account,
+    STATUS_DONE, STATUS_IN_PROGRESS, TodoAdded, TodoDeleted, TodoItem, TodoStatusSet,
 };
+use crate::modules::todo::local::LocalTodoBackend;
 use crate::modules::{Executor, parse_simple_args};
 use crate::output::Output;
 
@@ -111,11 +111,8 @@ impl Executor for TodoModule {
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
-
-        // DI seam: the module never branches on provider or touches the keyring —
-        // all of that lives in `for_account`.
-        let backend = for_account(account)?;
-        dispatch(&*backend, action, &flags, &positional).await
+        let backend = LocalTodoBackend::new(account.clone());
+        dispatch(&backend, action, &flags, &positional).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check.
@@ -125,12 +122,10 @@ impl Executor for TodoModule {
 }
 
 /// Provider-agnostic action dispatch. Shared by `execute` (real backend) and the
-/// `MockTodoBackend` acceptance tests ([R018](../../../docs/adr/R018-backend-domain-mocks.md)):
-/// it maps an action + parsed args onto a `TodoBackend` trait call and renders the returned
-/// domain struct. Because it takes `&dyn TodoBackend`, the test suite can inject an in-memory
-/// mock and exercise the entire action path without SQLite or keyring.
+/// It maps an action + parsed args onto a backend call and renders the
+/// result.
 pub(crate) async fn dispatch(
-    backend: &dyn TodoBackend,
+    backend: &LocalTodoBackend,
     action: &str,
     flags: &HashMap<String, String>,
     positional: &[String],
@@ -175,7 +170,7 @@ pub(crate) async fn dispatch(
     }
 }
 
-// ============ Rendering (R018) ============
+// ============ Rendering ============
 
 /// Render `list` result: a Records table (text) or a JSON array.
 fn render_list(items: Vec<TodoItem>) -> Output {
@@ -253,7 +248,6 @@ fn render_delete(r: TodoDeleted) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::todo::backend::testkit::MockTodoBackend;
     use crate::util::json_mode;
 
     fn sample_item() -> TodoItem {
@@ -266,15 +260,27 @@ mod tests {
         }
     }
 
-    /// (a) The full action path — parse → backend → render — runs end-to-end against a
-    /// `MockTodoBackend` with no SQLite. This proves the DI seam keeps provider /
-    /// keyring concerns out of the action layer.
+    /// The full action path — parse → local backend → render — against a real
+    /// in-memory SQLite database.
+    ///
+    /// This replaced a `MockTodoBackend` when the `TodoBackend` trait was dropped
+    /// ([R025](../../../../docs/adr/R025-drop-action-backend-trait.md)). The real
+    /// database is the stronger net: it covers the storage half the mock had to
+    /// fake.
     #[tokio::test]
-    async fn dispatch_with_mock_runs_action_path() {
-        let backend = MockTodoBackend {
-            items: vec![sample_item()],
-            ..Default::default()
+    async fn dispatch_list_runs_against_real_sqlite() {
+        let db = crate::modules::local::TestDbPath::new("everyday-todo-dispatch").await;
+        let account = crate::config::TodoAccount {
+            name: "test".into(),
+            provider: "local".into(),
+            db_path: Some(db.as_str()),
         };
+        let backend = LocalTodoBackend::new(account);
+        backend
+            .add("写文档", Some("2026-07-15"), Some("P0"))
+            .await
+            .unwrap();
+
         let mut flags = HashMap::new();
         flags.insert("all".into(), String::new());
 
@@ -282,12 +288,45 @@ mod tests {
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "status", "due", "priority"]);
-                assert_eq!(rows, vec![vec!["t1", "写文档", "Todo", "2026-07-15", "P0"]]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], "写文档");
+                assert_eq!(rows[0][2], "Todo");
+                assert_eq!(rows[0][3], "2026-07-15");
+                assert_eq!(rows[0][4], "P0");
             }
             other => panic!("expected Records, got {other:?}"),
         }
     }
 
+    /// The render layer is independent of storage: the same domain data renders
+    /// identically whether it came from SQLite or anywhere else.
+    #[test]
+    fn render_is_storage_agnostic_for_same_domain_data() {
+        let item = sample_item();
+
+        let text_out = render_list(vec![item.clone()]);
+        match text_out {
+            Output::Records { headers, rows } => {
+                assert_eq!(headers, vec!["id", "title", "status", "due", "priority"]);
+                assert_eq!(rows[0][0], "t1");
+                assert_eq!(rows[0][2], "Todo");
+            }
+            other => panic!("expected Records, got {other:?}"),
+        }
+
+        json_mode::set_json_mode(true);
+        let json_out = render_list(vec![item]);
+        json_mode::set_json_mode(false);
+        if let Output::Json(Value::Array(arr)) = json_out {
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["id"], json!("t1"));
+            assert_eq!(arr[0]["title"], json!("写文档"));
+            assert_eq!(arr[0]["status"], json!("Todo"));
+            assert_eq!(arr[0]["due"], json!("2026-07-15"));
+        } else {
+            panic!("expected JSON array, got {json_out:?}");
+        }
+    }
     /// (b) The render layer is provider-agnostic: the same domain data renders identically
     /// regardless of the source backend. We render directly with
     /// MockTodoBackend-supplied data and assert both text (Records) and JSON shapes.

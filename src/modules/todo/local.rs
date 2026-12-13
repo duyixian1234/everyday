@@ -5,14 +5,13 @@
 //! credentials; the table is created lazily on first use. The Notion provider was
 //! removed in v0.13.0 ([R019](../../../docs/adr/R019-remove-notion-provider.md)).
 
-use async_trait::async_trait;
 use sqlx::Row;
 
 use crate::config::TodoAccount;
 use crate::error::{AgentError, Result};
 use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::todo::backend::{
-    STATUS_DONE, STATUS_TODO, TodoAdded, TodoBackend, TodoDeleted, TodoItem, TodoStatusSet,
+    STATUS_DONE, STATUS_TODO, TodoAdded, TodoDeleted, TodoItem, TodoStatusSet,
 };
 use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
@@ -88,12 +87,9 @@ impl LocalTodoBackend {
     pub fn new(account: TodoAccount) -> Self {
         Self { account }
     }
-}
 
-#[async_trait]
-impl TodoBackend for LocalTodoBackend {
     /// `list [--all]` (local): list tasks, filtering done by default, ordered by due ascending (nulls last).
-    async fn list(&self, all: bool) -> Result<Vec<TodoItem>> {
+    pub async fn list(&self, all: bool) -> Result<Vec<TodoItem>> {
         let pool = open(&self.account).await?;
 
         let sql = if all {
@@ -124,7 +120,7 @@ impl TodoBackend for LocalTodoBackend {
     }
 
     /// `add --title T [--due DATE] [--priority P]` (local): create a new task.
-    async fn add(
+    pub async fn add(
         &self,
         title: &str,
         due: Option<&str>,
@@ -159,7 +155,7 @@ impl TodoBackend for LocalTodoBackend {
     ///
     /// Guarded on `deleted_at IS NULL`: a soft-deleted todo is not addressable,
     /// and a view cannot protect an UPDATE.
-    async fn set_status(&self, id: &str, status: &str) -> Result<TodoStatusSet> {
+    pub async fn set_status(&self, id: &str, status: &str) -> Result<TodoStatusSet> {
         let pool = open(&self.account).await?;
         let now = chrono::Utc::now().to_rfc3339();
         let res = sqlx::query(
@@ -193,7 +189,7 @@ impl TodoBackend for LocalTodoBackend {
     /// receipt carry the title and makes "already deleted" indistinguishable
     /// from "never existed" — both are `InvalidArgument`, because a
     /// soft-deleted row is not addressable.
-    async fn delete(&self, id: &str) -> Result<TodoDeleted> {
+    pub async fn delete(&self, id: &str) -> Result<TodoDeleted> {
         let pool = open(&self.account).await?;
         let row = sqlx::query("SELECT title FROM todos WHERE id = ?1 AND deleted_at IS NULL")
             .bind(id)

@@ -9,7 +9,6 @@
 //! structs so the module's render layer is backend-agnostic
 //! ([R018](../../../docs/adr/R018-backend-domain-mocks.md)).
 
-use async_trait::async_trait;
 use serde_json::{Map, Value};
 use sqlx::{Row, SqlitePool};
 
@@ -17,7 +16,7 @@ use crate::config::NoteAccount;
 use crate::error::{AgentError, Result};
 use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::note::backend::{
-    NoteAppended, NoteBackend, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
+    NoteAppended, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
 };
 use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
@@ -265,31 +264,28 @@ impl LocalNoteBackend {
     pub fn new(account: NoteAccount) -> Self {
         Self { account }
     }
-}
 
-#[async_trait]
-impl NoteBackend for LocalNoteBackend {
-    async fn search(&self, query: &str, limit: usize) -> Result<Vec<NoteSummary>> {
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<NoteSummary>> {
         search(&self.account, query, limit).await
     }
 
-    async fn list(&self, limit: usize) -> Result<Vec<NoteListEntry>> {
+    pub async fn list(&self, limit: usize) -> Result<Vec<NoteListEntry>> {
         list(&self.account, limit).await
     }
 
-    async fn create(&self, title: &str, props: &[(String, String)]) -> Result<NoteCreated> {
+    pub async fn create(&self, title: &str, props: &[(String, String)]) -> Result<NoteCreated> {
         create(&self.account, title, props).await
     }
 
-    async fn read(&self, page_id: &str) -> Result<NoteRead> {
+    pub async fn read(&self, page_id: &str) -> Result<NoteRead> {
         read(&self.account, page_id).await
     }
 
-    async fn append(&self, page_id: &str, text: &str) -> Result<NoteAppended> {
+    pub async fn append(&self, page_id: &str, text: &str) -> Result<NoteAppended> {
         append(&self.account, page_id, text).await
     }
 
-    async fn update(&self, page_id: &str, props: &[(String, String)]) -> Result<NoteUpdated> {
+    pub async fn update(&self, page_id: &str, props: &[(String, String)]) -> Result<NoteUpdated> {
         update(&self.account, page_id, props).await
     }
 }

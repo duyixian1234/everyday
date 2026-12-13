@@ -1,10 +1,10 @@
 //! Bookmark module: save / browse web bookmarks, local SQLite only
 //! (Notion provider removed in v0.13.0 — [R019](../../../docs/adr/R019-remove-notion-provider.md)).
 //!
-//! Action dispatch is dependency-inverted: `execute` resolves the account, builds a
-//! `Box<dyn BookmarkBackend>` via [`for_account`], calls the corresponding trait method, and
-//! renders the returned domain struct ([R016](../../../docs/adr/R016-action-backend-di.md)
-//! / [R018](../../../docs/adr/R018-backend-domain-mocks.md)).
+//! Action dispatch reaches the local SQLite backend directly and renders the
+//! returned domain struct. The [`BookmarkBackend`] trait this used to go through was
+//! dropped once it had a single adapter
+//! ([R025](../../../docs/adr/R025-drop-action-backend-trait.md)).
 //!
 //! Supported `action`s:
 //! - `add`      collect a bookmark (`--url` required, `--title` required, `--tags` optional comma-separated)
@@ -21,9 +21,8 @@ use serde_json::{Value, json};
 
 use crate::config::BookmarkModuleConfig;
 use crate::error::{AgentError, Result};
-use crate::modules::bookmark::backend::{
-    BookmarkAdded, BookmarkBackend, BookmarkItem, for_account,
-};
+use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkItem};
+use crate::modules::bookmark::local::LocalBookmarkBackend;
 use crate::modules::local::parse_tags;
 use crate::modules::{Executor, parse_simple_args};
 use crate::output::Output;
@@ -96,11 +95,8 @@ impl Executor for BookmarkModule {
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
-
-        // DI seam: the module never branches on provider or touches the keyring —
-        // all of that lives in `for_account`.
-        let backend = for_account(account)?;
-        dispatch(&*backend, action, &flags, &positional).await
+        let backend = LocalBookmarkBackend::new(account.clone());
+        dispatch(&backend, action, &flags, &positional).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check.
@@ -109,10 +105,9 @@ impl Executor for BookmarkModule {
     }
 }
 
-/// Provider-agnostic action dispatch. Shared by `execute` (real backend) and the
-/// `MockBookmarkBackend` acceptance tests ([R018](../../../docs/adr/R018-backend-domain-mocks.md)).
+/// Action dispatch over the concrete local backend.
 pub(crate) async fn dispatch(
-    backend: &dyn BookmarkBackend,
+    backend: &LocalBookmarkBackend,
     action: &str,
     flags: &HashMap<String, String>,
     positional: &[String],
@@ -152,7 +147,7 @@ pub(crate) async fn dispatch(
     }
 }
 
-// ============ Rendering (R018) ============
+// ============ Rendering ============
 
 /// Render `add` result.
 fn render_add(r: BookmarkAdded) -> Output {
@@ -200,8 +195,6 @@ fn render_list(items: Vec<BookmarkItem>) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use crate::modules::bookmark::backend::testkit::MockBookmarkBackend;
     use crate::util::json_mode;
 
     #[test]
@@ -223,25 +216,38 @@ mod tests {
         }
     }
 
-    /// (a) The full action path — parse → backend → render — runs end-to-end against a
-    /// `MockBookmarkBackend` with no SQLite. This proves the DI seam keeps provider /
-    /// keyring concerns out of the action layer.
+    /// The full action path — parse → local backend → render — against a real
+    /// in-memory SQLite database.
+    ///
+    /// This replaced a `MockBookmarkBackend` when the `BookmarkBackend` trait was
+    /// dropped ([R025](../../../../docs/adr/R025-drop-action-backend-trait.md)).
     #[tokio::test]
-    async fn dispatch_with_mock_runs_action_path() {
-        let backend = MockBookmarkBackend {
-            items: vec![sample_item()],
-            ..Default::default()
+    async fn dispatch_list_runs_against_real_sqlite() {
+        let db = crate::modules::local::TestDbPath::new("everyday-bookmark-dispatch").await;
+        let account = crate::config::BookmarkAccount {
+            name: "test".into(),
+            provider: "local".into(),
+            db_path: Some(db.as_str()),
         };
-        let flags = HashMap::new();
+        let backend = LocalBookmarkBackend::new(account);
+        backend
+            .add(
+                "https://example.com",
+                "示例书签",
+                &["rust".to_string(), "cli".to_string()],
+            )
+            .await
+            .unwrap();
 
+        let flags = HashMap::new();
         let out = dispatch(&backend, "list", &flags, &[]).await.unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "url", "tags"]);
-                assert_eq!(
-                    rows,
-                    vec![vec!["b1", "示例书签", "https://example.com", "rust, cli"]]
-                );
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], "示例书签");
+                assert_eq!(rows[0][2], "https://example.com");
+                // Tags are read back from `bookmark_tags` ordered by tag.\n                assert_eq!(rows[0][3], "cli, rust");
             }
             other => panic!("expected Records, got {other:?}"),
         }
@@ -280,15 +286,32 @@ mod tests {
         }
     }
 
+    /// A bookmark account backed by a fresh in-memory database, with one seeded
+    /// bookmark that has two tags.
+    async fn seeded() -> (LocalBookmarkBackend, crate::modules::local::TestDbPath) {
+        let db = crate::modules::local::TestDbPath::new("everyday-bookmark-search").await;
+        let account = crate::config::BookmarkAccount {
+            name: "test".into(),
+            provider: "local".into(),
+            db_path: Some(db.as_str()),
+        };
+        let backend = LocalBookmarkBackend::new(account);
+        backend
+            .add(
+                "https://example.com",
+                "示例书签",
+                &["rust".to_string(), "cli".to_string()],
+            )
+            .await
+            .unwrap();
+        (backend, db)
+    }
+
     /// `search` reaches the backend with the positional query and renders like
     /// `list`.
     #[tokio::test]
     async fn dispatch_search_passes_query_and_renders() {
-        let backend = MockBookmarkBackend {
-            items: vec![sample_item()],
-            ..Default::default()
-        };
-
+        let (backend, _db) = seeded().await;
         let out = dispatch(&backend, "search", &HashMap::new(), &["示例".to_string()])
             .await
             .unwrap();
@@ -296,7 +319,7 @@ mod tests {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "url", "tags"]);
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0][0], "b1");
+                assert_eq!(rows[0][1], "示例书签");
             }
             other => panic!("expected Records, got {other:?}"),
         }
@@ -306,10 +329,7 @@ mod tests {
     /// rather than an error.
     #[tokio::test]
     async fn dispatch_search_matches_tag_and_empty_on_miss() {
-        let backend = MockBookmarkBackend {
-            items: vec![sample_item()],
-            ..Default::default()
-        };
+        let (backend, _db) = seeded().await;
 
         let hit = dispatch(&backend, "search", &HashMap::new(), &["rust".to_string()])
             .await
@@ -330,7 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_search_without_query_errors() {
-        let backend = MockBookmarkBackend::default();
+        let (backend, _db) = seeded().await;
         let err = dispatch(&backend, "search", &HashMap::new(), &[])
             .await
             .unwrap_err();
@@ -339,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_search_rejects_non_numeric_limit() {
-        let backend = MockBookmarkBackend::default();
+        let (backend, _db) = seeded().await;
         let mut flags = HashMap::new();
         flags.insert("limit".into(), "abc".into());
         let err = dispatch(&backend, "search", &flags, &["x".to_string()])

@@ -25,9 +25,9 @@ use crate::config::{NoteAccount, NoteModuleConfig};
 use crate::error::{AgentError, Result};
 use crate::modules::Executor;
 use crate::modules::note::backend::{
-    NoteAppended, NoteBackend, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
-    for_account,
+    NoteAppended, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
 };
+use crate::modules::note::local::LocalNoteBackend;
 use crate::output::Output;
 
 pub struct NoteModule {
@@ -109,19 +109,8 @@ impl Executor for NoteModule {
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
-
-        // DI seam: the module never branches on provider or touches the keyring —
-        // all of that lives in `for_account`.
-        let backend = for_account(account)?;
-        dispatch(
-            backend.as_ref(),
-            account,
-            action,
-            &flags,
-            &multi,
-            &positional,
-        )
-        .await
+        let backend = LocalNoteBackend::new(account.clone());
+        dispatch(&backend, account, action, &flags, &multi, &positional).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check, so the
@@ -131,12 +120,14 @@ impl Executor for NoteModule {
     }
 }
 
-/// Core action dispatch, parameterized over a `NoteBackend`. `execute` supplies a real
-/// backend via `for_account`; tests supply a `MockNoteBackend`. This is the DI seam that
-/// keeps the action path free of provider / keyring concerns
-/// ([R016](../../../docs/adr/R016-action-backend-di.md)).
+/// Core action dispatch over the concrete local backend.
+///
+/// Kept separate from `execute` so action decoding and rendering can be
+/// exercised without a `Config`. The `NoteBackend` trait this used to take was
+/// dropped once it had a single adapter
+/// ([R025](../../../docs/adr/R025-drop-action-backend-trait.md)).
 async fn dispatch(
-    backend: &dyn NoteBackend,
+    backend: &LocalNoteBackend,
     account: &NoteAccount,
     action: &str,
     flags: &HashMap<String, String>,
@@ -407,7 +398,6 @@ fn render_update(d: NoteUpdated) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::note::backend::testkit::MockNoteBackend;
 
     #[test]
     fn parse_args_handles_repeated_prop() {
@@ -451,33 +441,23 @@ mod tests {
         assert!(split_props(&multi).is_err());
     }
 
-    // ---- T13.3: DI acceptance guard via MockNoteBackend ----
-
-    /// Build a minimal local `NoteAccount` with no defaults; enough to drive `dispatch`
-    /// without touching the keyring or any provider.
-    fn dummy_account() -> NoteAccount {
-        NoteAccount {
+    /// The full action path — parse → local backend → render — against a real
+    /// in-memory SQLite database.
+    ///
+    /// This replaced a `MockNoteBackend` when the `NoteBackend` trait was dropped
+    /// ([R025](../../../../docs/adr/R025-drop-action-backend-trait.md)).
+    #[tokio::test]
+    async fn dispatch_search_runs_against_real_sqlite() {
+        let db = crate::modules::local::TestDbPath::new("everyday-note-dispatch").await;
+        let account = NoteAccount {
             name: "test".into(),
             provider: "local".into(),
             default_page_id: None,
-            db_path: None,
-        }
-    }
-
-    /// (a) The full action path — parse → backend → render — runs end-to-end against a
-    /// `MockNoteBackend` with no SQLite. This proves the DI seam keeps provider /
-    /// keyring concerns out of the action layer.
-    #[tokio::test]
-    async fn dispatch_with_mock_runs_action_path() {
-        let backend = MockNoteBackend {
-            summaries: vec![NoteSummary {
-                id: "p1".into(),
-                title: "Rust 笔记".into(),
-                updated: "2026-07-12".into(),
-            }],
-            ..Default::default()
+            db_path: Some(db.as_str()),
         };
-        let account = dummy_account();
+        let backend = LocalNoteBackend::new(account.clone());
+        backend.create("Rust 笔记", &[]).await.unwrap();
+
         let mut flags = HashMap::new();
         flags.insert("query".into(), "rust".into());
 
@@ -487,7 +467,8 @@ mod tests {
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "last_edited"]);
-                assert_eq!(rows, vec![vec!["p1", "Rust 笔记", "2026-07-12"]]);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][1], "Rust 笔记");
             }
             other => panic!("expected Records, got {other:?}"),
         }
