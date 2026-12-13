@@ -285,10 +285,10 @@ fn log_cycle_completed(result: &CycleResult) {
         target: "everyday",
         _log = "cycle_completed",
         ok = result.ok(),
-        timeline_events = result.timeline.as_ref().map(|a| a.events).unwrap_or(0),
-        mail_folders = result.mail.as_ref().map(|a| a.folders).unwrap_or(0),
-        mail_envelopes = result.mail.as_ref().map(|a| a.envelopes).unwrap_or(0),
-        rss_items = result.rss.as_ref().map(|a| a.items).unwrap_or(0),
+        timeline_events = result.timeline_events(),
+        mail_folders = result.mail_folders(),
+        mail_envelopes = result.mail_envelopes(),
+        rss_items = result.rss_items(),
     );
 }
 
@@ -316,14 +316,7 @@ fn render_cycle(result: &CycleResult) -> Output {
         ] {
             match a {
                 None => {}
-                Some(a) if a.ok => {
-                    let detail = match label {
-                        "timeline" => format!("{} events", a.events),
-                        "mail" => format!("{} folders, {} envelopes", a.folders, a.envelopes),
-                        _ => format!("{} items", a.items),
-                    };
-                    lines.push(format!("{label}: {detail}"));
-                }
+                Some(a) if a.ok => lines.push(format!("{label}: {}", a.summary())),
                 Some(a) => lines.push(format!(
                     "{label}: failed: {}",
                     a.error.as_deref().unwrap_or("unknown error")
@@ -408,40 +401,29 @@ fn render_status(state: &DaemonState) -> Output {
         ));
     }
 
-    let mut source_lines: Vec<String> = Vec::new();
-    if let Some(tl) = &state.sources.timeline {
+    // One table for all three sources: the shapes differ only in `summary()`,
+    // which `ActionResult` owns.
+    let source_lines: Vec<String> = [
+        ("timeline", &state.sources.timeline),
+        ("mail", &state.sources.mail),
+        ("rss", &state.sources.rss),
+    ]
+    .into_iter()
+    .filter_map(|(label, result)| {
+        let result = result.as_ref()?;
         let mut line = format!(
-            "  timeline: {} ({} events",
-            ok_label(Some(tl.ok)),
-            tl.events
+            "  {label}: {} ({}{}",
+            ok_label(Some(result.ok)),
+            result.summary(),
+            match &result.error {
+                Some(e) => format!(", error: {e}"),
+                None => String::new(),
+            }
         );
-        if let Some(e) = &tl.error {
-            line.push_str(&format!(", error: {e}"));
-        }
         line.push(')');
-        source_lines.push(line);
-    }
-    if let Some(m) = &state.sources.mail {
-        let mut line = format!(
-            "  mail: {} ({} folders, {} envelopes",
-            ok_label(Some(m.ok)),
-            m.folders,
-            m.envelopes
-        );
-        if let Some(e) = &m.error {
-            line.push_str(&format!(", error: {e}"));
-        }
-        line.push(')');
-        source_lines.push(line);
-    }
-    if let Some(r) = &state.sources.rss {
-        let mut line = format!("  rss: {} ({} items", ok_label(Some(r.ok)), r.items);
-        if let Some(e) = &r.error {
-            line.push_str(&format!(", error: {e}"));
-        }
-        line.push(')');
-        source_lines.push(line);
-    }
+        Some(line)
+    })
+    .collect();
     if !source_lines.is_empty() {
         lines.push("Sources:".into());
         lines.extend(source_lines);
@@ -527,9 +509,7 @@ mod tests {
     // ── render_status ──
 
     fn sample_state(running: bool) -> DaemonState {
-        use crate::modules::daemon::state::{
-            DaemonSources, MailSourceState, RssSourceState, TimelineSourceState,
-        };
+        use crate::modules::daemon::state::DaemonSources;
         use chrono::{DateTime, Utc};
         let ts = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         DaemonState {
@@ -548,22 +528,9 @@ mod tests {
             },
             exit_ok: if running { None } else { Some(true) },
             sources: DaemonSources {
-                timeline: Some(TimelineSourceState {
-                    ok: true,
-                    events: 12,
-                    error: None,
-                }),
-                mail: Some(MailSourceState {
-                    ok: true,
-                    folders: 8,
-                    envelopes: 34,
-                    error: None,
-                }),
-                rss: Some(RssSourceState {
-                    ok: true,
-                    items: 5,
-                    error: None,
-                }),
+                timeline: Some(crate::modules::daemon::cycle::ActionResult::timeline_ok(12)),
+                mail: Some(crate::modules::daemon::cycle::ActionResult::mail_ok(8, 34)),
+                rss: Some(crate::modules::daemon::cycle::ActionResult::rss_ok(5)),
             },
         }
     }
@@ -587,10 +554,12 @@ mod tests {
     #[test]
     fn render_status_stopped_shows_exit_and_failed_source() {
         let mut state = sample_state(false);
-        state.sources.mail = Some(crate::modules::daemon::state::MailSourceState {
+        state.sources.mail = Some(crate::modules::daemon::cycle::ActionResult {
             ok: false,
-            folders: 0,
-            envelopes: 0,
+            counts: crate::modules::daemon::cycle::SourceCount::Mail {
+                folders: 0,
+                envelopes: 0,
+            },
             error: Some("connection refused".into()),
         });
         let out = render_status(&state);
@@ -690,7 +659,13 @@ mod tests {
     fn render_cycle_text_failed_action_notes_failure() {
         use crate::modules::daemon::cycle::ActionResult;
         let mut cycle = sample_cycle();
-        cycle.mail = Some(ActionResult::failed("connection refused"));
+        cycle.mail = Some(ActionResult::failed(
+            crate::modules::daemon::cycle::SourceCount::Mail {
+                folders: 0,
+                envelopes: 0,
+            },
+            "connection refused",
+        ));
         let out = render_cycle(&cycle);
         let text = match out {
             Output::Text(t) => t,

@@ -22,37 +22,19 @@ use crate::modules::daemon::cycle::ActionResult;
 
 // ─── Schema ───────────────────────────────────────────────────────────
 
-/// Timeline source result in the state file.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TimelineSourceState {
-    pub ok: bool,
-    pub events: usize,
-    pub error: Option<String>,
-}
-
-/// Mail source result in the state file.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MailSourceState {
-    pub ok: bool,
-    pub folders: usize,
-    pub envelopes: usize,
-    pub error: Option<String>,
-}
-
-/// RSS source result in the state file.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RssSourceState {
-    pub ok: bool,
-    pub items: usize,
-    pub error: Option<String>,
-}
-
 /// Per-source results (all `None` until the first cycle completes).
+///
+/// The three `Option<ActionResult>` fields replace the former
+/// `TimelineSourceState` / `MailSourceState` / `RssSourceState` mirrors. Those
+/// three structs were a field-by-field copy of `ActionResult`'s union, and
+/// `from_cycle` existed only to perform that copy. `ActionResult` now
+/// serialises to exactly the old per-source JSON shape, so `daemon-state.json`
+/// is unchanged and `from_cycle` is a clone.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct DaemonSources {
-    pub timeline: Option<TimelineSourceState>,
-    pub mail: Option<MailSourceState>,
-    pub rss: Option<RssSourceState>,
+    pub timeline: Option<ActionResult>,
+    pub mail: Option<ActionResult>,
+    pub rss: Option<ActionResult>,
 }
 
 /// The complete daemon state document (serialised to `daemon-state.json`).
@@ -124,29 +106,19 @@ impl DaemonSources {
         ])
     }
 
-    /// Build from the cycle engine's `ActionResult` options.
+    /// Build from the cycle engine's per-source results.
+    ///
+    /// The three mirror structs this used to copy into are gone, so this is now
+    /// a clone rather than a 25-line field-by-field translation.
     pub fn from_cycle(
         timeline: &Option<ActionResult>,
         mail: &Option<ActionResult>,
         rss: &Option<ActionResult>,
     ) -> Self {
         Self {
-            timeline: timeline.as_ref().map(|a| TimelineSourceState {
-                ok: a.ok,
-                events: a.events,
-                error: a.error.clone(),
-            }),
-            mail: mail.as_ref().map(|a| MailSourceState {
-                ok: a.ok,
-                folders: a.folders,
-                envelopes: a.envelopes,
-                error: a.error.clone(),
-            }),
-            rss: rss.as_ref().map(|a| RssSourceState {
-                ok: a.ok,
-                items: a.items,
-                error: a.error.clone(),
-            }),
+            timeline: timeline.clone(),
+            mail: mail.clone(),
+            rss: rss.clone(),
         }
     }
 }
@@ -291,7 +263,7 @@ pub fn check_reentry_at(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::daemon::cycle::ActionResult;
+    use crate::modules::daemon::cycle::{ActionResult, SourceCount};
 
     /// Unique temp path per test (includes PID to avoid parallel collision).
     fn tmp_path(name: &str) -> PathBuf {
@@ -329,15 +301,17 @@ mod tests {
     fn update_cycle_sets_fields() {
         let mut s = DaemonState::initial(1, true, 60);
         let sources = DaemonSources {
-            timeline: Some(TimelineSourceState {
+            timeline: Some(ActionResult {
                 ok: true,
-                events: 5,
+                counts: SourceCount::Timeline { events: 5 },
                 error: None,
             }),
-            mail: Some(MailSourceState {
+            mail: Some(ActionResult {
                 ok: true,
-                folders: 3,
-                envelopes: 10,
+                counts: SourceCount::Mail {
+                    folders: 3,
+                    envelopes: 10,
+                },
                 error: None,
             }),
             rss: None,
@@ -346,8 +320,17 @@ mod tests {
         assert_eq!(s.cycles, 1);
         assert!(s.last_cycle_at.is_some());
         assert_eq!(s.last_cycle_ok, Some(true));
-        assert_eq!(s.sources.timeline.as_ref().unwrap().events, 5);
-        assert_eq!(s.sources.mail.as_ref().unwrap().folders, 3);
+        assert_eq!(
+            s.sources.timeline.as_ref().unwrap().counts,
+            SourceCount::Timeline { events: 5 }
+        );
+        assert_eq!(
+            s.sources.mail.as_ref().unwrap().counts,
+            SourceCount::Mail {
+                folders: 3,
+                envelopes: 10
+            }
+        );
         assert!(s.sources.rss.is_none());
     }
 
@@ -355,15 +338,17 @@ mod tests {
     fn update_cycle_ok_false_when_any_source_fails() {
         let mut s = DaemonState::initial(1, true, 60);
         let sources = DaemonSources {
-            timeline: Some(TimelineSourceState {
+            timeline: Some(ActionResult {
                 ok: true,
-                events: 5,
+                counts: SourceCount::Timeline { events: 5 },
                 error: None,
             }),
-            mail: Some(MailSourceState {
+            mail: Some(ActionResult {
                 ok: false,
-                folders: 0,
-                envelopes: 0,
+                counts: SourceCount::Mail {
+                    folders: 0,
+                    envelopes: 0,
+                },
                 error: Some("connection refused".into()),
             }),
             rss: None,
@@ -487,17 +472,20 @@ mod tests {
         let timeline = Some(ActionResult::timeline_ok(7));
         let mail = Some(ActionResult::mail_ok(4, 15));
         let rss = Some(ActionResult::rss_ok(3));
+        // `from_cycle` is now a plain clone: the old field-by-field translation
+        // into three mirror structs is gone.
         let sources = DaemonSources::from_cycle(&timeline, &mail, &rss);
-        assert_eq!(sources.timeline.as_ref().unwrap().events, 7);
-        let mail_state = sources.mail.as_ref().unwrap();
-        assert_eq!(mail_state.folders, 4);
-        assert_eq!(mail_state.envelopes, 15);
-        assert_eq!(sources.rss.as_ref().unwrap().items, 3);
+        assert_eq!(sources.timeline, timeline);
+        assert_eq!(sources.mail, mail);
+        assert_eq!(sources.rss, rss);
     }
 
     #[test]
     fn from_cycle_with_failed_action() {
-        let timeline = Some(ActionResult::failed("timeout"));
+        let timeline = Some(ActionResult::failed(
+            SourceCount::Timeline { events: 0 },
+            "timeout",
+        ));
         let sources = DaemonSources::from_cycle(&timeline, &None, &None);
         let tl = sources.timeline.unwrap();
         assert!(!tl.ok);
@@ -602,20 +590,22 @@ mod tests {
             ),
             exit_ok: Some(true),
             sources: DaemonSources {
-                timeline: Some(TimelineSourceState {
+                timeline: Some(ActionResult {
                     ok: true,
-                    events: 12,
+                    counts: SourceCount::Timeline { events: 12 },
                     error: None,
                 }),
-                mail: Some(MailSourceState {
+                mail: Some(ActionResult {
                     ok: true,
-                    folders: 8,
-                    envelopes: 34,
+                    counts: SourceCount::Mail {
+                        folders: 8,
+                        envelopes: 34,
+                    },
                     error: None,
                 }),
-                rss: Some(RssSourceState {
+                rss: Some(ActionResult {
                     ok: true,
-                    items: 5,
+                    counts: SourceCount::Rss { items: 5 },
                     error: None,
                 }),
             },

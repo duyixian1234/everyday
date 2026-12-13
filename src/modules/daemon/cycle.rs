@@ -24,19 +24,41 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::modules::rss::RssBackend;
 
-/// Outcome of a single sync action within a cycle (feeds the daemon state
-/// file, t3). Counters default to 0; only the relevant one is set.
-#[derive(Debug, Clone, Default)]
+/// The counters one source reports. Each variant carries exactly the fields
+/// that source's JSON object exposes, so the state file and `--json` output
+/// keep their per-source shapes (`events` / `folders`+`envelopes` / `items`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceCount {
+    Timeline { events: usize },
+    Mail { folders: usize, envelopes: usize },
+    Rss { items: usize },
+}
+
+impl SourceCount {
+    /// Human detail, e.g. `12 events` / `3 folders, 40 envelopes` / `9 items`.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Timeline { events } => format!("{events} events"),
+            Self::Mail { folders, envelopes } => {
+                format!("{folders} folders, {envelopes} envelopes")
+            }
+            Self::Rss { items } => format!("{items} items"),
+        }
+    }
+}
+
+/// Outcome of a single sync action within a cycle.
+///
+/// The state file and both renderers used to consume two parallel schemas for
+/// this — `ActionResult` (a union of every source's counters) in the cycle
+/// engine and `TimelineSourceState`/`MailSourceState`/`RssSourceState` in the
+/// state file — with `DaemonSources::from_cycle` copying field by field between
+/// them. One type now serves both; [`ActionResult`] serialises to a per-source
+/// object whose extra keys come from its [`SourceCount`] variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionResult {
     pub ok: bool,
-    /// Events written by the timeline pull.
-    pub events: usize,
-    /// Folders synced by the mail cache action.
-    pub folders: usize,
-    /// Envelopes added by the mail cache action.
-    pub envelopes: usize,
-    /// Items pulled by the rss action.
-    pub items: usize,
+    pub counts: SourceCount,
     /// Aggregated error messages (None when ok).
     pub error: Option<String>,
 }
@@ -45,34 +67,100 @@ impl ActionResult {
     pub fn timeline_ok(events: usize) -> Self {
         Self {
             ok: true,
-            events,
-            ..Self::default()
+            counts: SourceCount::Timeline { events },
+            error: None,
         }
     }
 
     pub fn mail_ok(folders: usize, envelopes: usize) -> Self {
         Self {
             ok: true,
-            folders,
-            envelopes,
-            ..Self::default()
+            counts: SourceCount::Mail { folders, envelopes },
+            error: None,
         }
     }
 
     pub fn rss_ok(items: usize) -> Self {
         Self {
             ok: true,
-            items,
-            ..Self::default()
+            counts: SourceCount::Rss { items },
+            error: None,
         }
     }
 
-    pub fn failed(err: impl Into<String>) -> Self {
+    /// A failed action of the given shape, with its counters preserved (a mail
+    /// sync can fail after syncing some folders).
+    pub fn failed(counts: SourceCount, err: impl Into<String>) -> Self {
         Self {
             ok: false,
+            counts,
             error: Some(err.into()),
-            ..Self::default()
         }
+    }
+
+    /// Human detail for the `ok` case.
+    pub fn summary(&self) -> String {
+        self.counts.summary()
+    }
+}
+
+// The wire shape is one object per source: `ok`, the variant's counters, and
+// `error`. Serialising here rather than deriving keeps the three public JSON
+// contracts (t4) in exactly one place.
+impl serde::Serialize for ActionResult {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("ok", &self.ok)?;
+        match &self.counts {
+            SourceCount::Timeline { events } => map.serialize_entry("events", events)?,
+            SourceCount::Mail { folders, envelopes } => {
+                map.serialize_entry("folders", folders)?;
+                map.serialize_entry("envelopes", envelopes)?;
+            }
+            SourceCount::Rss { items } => map.serialize_entry("items", items)?,
+        }
+        map.serialize_entry("error", &self.error)?;
+        map.end()
+    }
+}
+
+// Reading the state file back needs the inverse. Which variant it was is
+// recoverable from the keys present, which is exactly how the three JSON shapes
+// differ.
+impl<'de> serde::Deserialize<'de> for ActionResult {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Raw {
+            ok: bool,
+            error: Option<String>,
+            events: Option<usize>,
+            folders: Option<usize>,
+            envelopes: Option<usize>,
+            items: Option<usize>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let counts = match (raw.events, raw.folders, raw.envelopes, raw.items) {
+            (Some(events), None, None, None) => SourceCount::Timeline { events },
+            (None, folders, envelopes, None) => SourceCount::Mail {
+                folders: folders.unwrap_or(0),
+                envelopes: envelopes.unwrap_or(0),
+            },
+            (None, None, None, Some(items)) => SourceCount::Rss { items },
+            // Ambiguous or absent counters: treat as an empty timeline result,
+            // which is what a state file written by an older version degrades to.
+            _ => SourceCount::Timeline { events: 0 },
+        };
+        Ok(Self {
+            ok: raw.ok,
+            counts,
+            error: raw.error,
+        })
     }
 }
 
@@ -94,6 +182,38 @@ impl CycleResult {
             self.mail.as_ref().map(|a| a.ok),
             self.rss.as_ref().map(|a| a.ok),
         ])
+    }
+
+    /// Events written by the timeline pull (0 when skipped).
+    pub fn timeline_events(&self) -> usize {
+        match self.timeline.as_ref().map(|a| &a.counts) {
+            Some(SourceCount::Timeline { events }) => *events,
+            _ => 0,
+        }
+    }
+
+    /// Folders synced by the mail action (0 when skipped).
+    pub fn mail_folders(&self) -> usize {
+        match self.mail.as_ref().map(|a| &a.counts) {
+            Some(SourceCount::Mail { folders, .. }) => *folders,
+            _ => 0,
+        }
+    }
+
+    /// Envelopes added by the mail action (0 when skipped).
+    pub fn mail_envelopes(&self) -> usize {
+        match self.mail.as_ref().map(|a| &a.counts) {
+            Some(SourceCount::Mail { envelopes, .. }) => *envelopes,
+            _ => 0,
+        }
+    }
+
+    /// Items pulled by the rss action (0 when skipped).
+    pub fn rss_items(&self) -> usize {
+        match self.rss.as_ref().map(|a| &a.counts) {
+            Some(SourceCount::Rss { items }) => *items,
+            _ => 0,
+        }
     }
 }
 
@@ -148,15 +268,13 @@ pub async fn run_cycle(config: &Arc<Config>, sources: &[String]) -> CycleResult 
                 if failed.is_empty() {
                     ActionResult::timeline_ok(events)
                 } else {
-                    ActionResult {
-                        ok: false,
-                        events,
-                        error: Some(failed.join("; ")),
-                        ..ActionResult::default()
-                    }
+                    ActionResult::failed(SourceCount::Timeline { events }, failed.join("; "))
                 }
             }
-            Err(e) => ActionResult::failed(format!("timeline: {e}")),
+            Err(e) => ActionResult::failed(
+                SourceCount::Timeline { events: 0 },
+                format!("timeline: {e}"),
+            ),
         },
     );
 
@@ -177,16 +295,11 @@ pub async fn run_cycle(config: &Arc<Config>, sources: &[String]) -> CycleResult 
                 }
             }
         }
+        let counts = SourceCount::Mail { folders, envelopes };
         result.mail = Some(if errors.is_empty() {
             ActionResult::mail_ok(folders, envelopes)
         } else {
-            ActionResult {
-                ok: false,
-                folders,
-                envelopes,
-                error: Some(errors.join("; ")),
-                ..ActionResult::default()
-            }
+            ActionResult::failed(counts, errors.join("; "))
         });
     }
 
@@ -204,12 +317,7 @@ pub async fn run_cycle(config: &Arc<Config>, sources: &[String]) -> CycleResult 
             }
         }
         result.rss = Some(match first_err {
-            Some(err) => ActionResult {
-                ok: false,
-                items,
-                error: Some(err),
-                ..ActionResult::default()
-            },
+            Some(err) => ActionResult::failed(SourceCount::Rss { items }, err),
             None => ActionResult::rss_ok(items),
         });
     }
@@ -464,7 +572,13 @@ mod tests {
             ..CycleResult::default()
         };
         assert!(result.ok());
-        result.mail = Some(ActionResult::failed("boom"));
+        result.mail = Some(ActionResult::failed(
+            SourceCount::Mail {
+                folders: 0,
+                envelopes: 0,
+            },
+            "boom",
+        ));
         assert!(!result.ok(), "an executed failure flips the verdict");
     }
 
