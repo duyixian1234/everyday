@@ -1,3 +1,49 @@
+## [0.21.0] - 2026-12-13
+
+### 🚀 Features
+
+- *(memory)* [**breaking**] Remove the memory module
+
+### 🐛 Bug Fixes
+
+- *(scripts)* Expand `~` in skill_link.ps1 before any path is used
+- *(mail)* Canonicalize the folder key on the cache delete and watermark writes
+- *(timeline)* Stop inventing timestamps, and honour the window's upper bound
+- *(test)* Isolate test databases in memory instead of colliding temp files
+- *(rss)* Stop an id-less, link-less entry from getting a new id every sync
+
+### 🚜 Refactor
+
+- *(rss)* Route `follow`/`unfollow` through the config editor
+- *(search)* Deepen `Searchable` so providers declare, not re-derive
+- *(mail)* One cache-first read path for list and search --cached
+- *(daemon)* One definition each for cycle success, freshness and the loop tail
+- *(util)* One home for the data directory and the SQLite pools
+- *(util)* One atomic-write rule instead of four drifting copies
+- Give three cross-module rules one owner each
+- *(timeline)* One provider adapter, and a policy that owns the window
+- *(rss)* One EntryView, three projections
+- *(daemon)* One result type instead of a union plus three mirrors
+- *(auth)* One module classification instead of five string matches
+- *(search)* Render hits from Hit's own Serialize, not a hand-spelled copy
+- *(search)* One adapter for the three local SQLite providers
+- *(note,todo,bookmark)* Drop the action-layer Backend trait
+- *(cli)* One argument representation instead of an argv round-trip
+
+### 📚 Documentation
+
+- Purge stale memory references from the user-facing docs
+- Correct five comments that still described memory as live
+- *(search)* Record S008 — providers declare a spec, matcher lives once
+- *(timeline)* Record L014 — no invented timestamps, window end enforced
+- *(util)* Fix a broken intra-doc link in util::args
+
+### 🧪 Testing
+
+- Run the integration suites on Windows, share one fixture
+
+
+
 ## [0.20.3] - 2026-12-12
 
 ### 🐛 Bug Fixes
