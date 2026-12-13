@@ -409,7 +409,7 @@ mod tests {
             "mail_send must be marked write: {}",
             t.description
         );
-        let t = tool_named(&tools, "memory_add");
+        let t = tool_named(&tools, "todo_add");
         assert!(t.description.contains("[WRITE]"));
         let t = tool_named(&tools, "task_run");
         assert!(t.description.contains("[WRITE]"));

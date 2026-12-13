@@ -13,10 +13,12 @@
 use assert_cmd::Command;
 
 /// Top-level subcommand set. Adding a module? Add it here too.
-/// Removing one? That is a BREAKING change — bump major, add an ADR, update this list.
+/// Removing one? That is a BREAKING change — bump the version's first non-zero
+/// component (the **minor** while the project is below 1.0, matching how R019's
+/// provider removal shipped as v0.13.0), add an ADR, update this list.
 const TOP_LEVEL_COMMANDS: &[&str] = &[
-    "health", "config", "bookmark", "search", "auth", "mail", "memory", "sync", "timeline", "rss",
-    "todo", "note", "cal", "mcp", "daemon", "task",
+    "health", "config", "bookmark", "search", "auth", "mail", "sync", "timeline", "rss", "todo",
+    "note", "cal", "mcp", "daemon", "task",
 ];
 
 /// Per-module action set: (module, actions).
@@ -32,12 +34,6 @@ const MODULE_ACTIONS: &[(&str, &[&str])] = &[
     ("todo", &["list", "add", "start", "complete", "delete"]),
     ("bookmark", &["add", "list", "search"]),
     ("timeline", &["today", "yesterday", "week", "month", "sync"]),
-    (
-        "memory",
-        &[
-            "add", "get", "relation", "list", "delete", "graph", "history", "export",
-        ],
-    ),
     ("config", &["path", "list", "get", "set", "init"]),
     ("search", &["query"]),
     ("sync", &["sync"]),

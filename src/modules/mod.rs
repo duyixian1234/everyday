@@ -114,7 +114,7 @@ impl HealthStatus {
 /// Shared helper for DB-backed modules' `health_check`: open the pool, then
 /// report `healthy` (or `degraded("<label> db: <error>")` on failure).
 ///
-/// Used by memory / timeline (and any future DB-backed module); the probe is
+/// Used by timeline (and any future DB-backed module); the probe is
 /// local-only by design ([F012 P3](../../docs/adr/F012-architecture-deepening-phase.md)).
 pub(crate) async fn db_health<F, Fut>(label: &str, open: F) -> Result<HealthStatus>
 where
@@ -368,13 +368,6 @@ impl ModuleRegistry {
             )),
         );
 
-        // Memory module (Phase 15, ADR K001–K004): single global instance,
-        // no account, no `auth` module touch.
-        modules.insert(
-            "memory",
-            Box::new(crate::modules::memory::MemoryModule::new()),
-        );
-
         // Cross-module unified search (Phase 11, ADR S001–S006).
         modules.insert(
             "search",
@@ -442,10 +435,9 @@ impl ModuleRegistry {
             };
             out.push((*name, status));
         }
-        // Deterministic order: config first, then alphabetical, then memory.
+        // Deterministic order: `config` first, then alphabetical.
         out.sort_by_key(|(name, _)| match *name {
             "config" => (0, *name),
-            "memory" => (2, *name),
             _ => (1, *name),
         });
         out
@@ -488,7 +480,6 @@ pub mod email_pool;
 pub mod imap_utf7;
 pub mod local;
 pub mod mcp;
-pub mod memory;
 pub mod note;
 pub mod rss;
 pub mod rss_items;
@@ -567,36 +558,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn health_check_all_orders_config_first_memory_last() {
+    async fn health_check_all_orders_config_first_then_alphabetical() {
         let mut modules: HashMap<&'static str, Box<dyn Executor>> = HashMap::new();
-        modules.insert(
-            "zebra",
-            Box::new(HealthModule {
-                status: HealthStatus::healthy(),
-            }),
-        );
-        modules.insert(
-            "config",
-            Box::new(HealthModule {
-                status: HealthStatus::healthy(),
-            }),
-        );
-        modules.insert(
-            "memory",
-            Box::new(HealthModule {
-                status: HealthStatus::healthy(),
-            }),
-        );
-        modules.insert(
-            "alpha",
-            Box::new(HealthModule {
-                status: HealthStatus::healthy(),
-            }),
-        );
+        for name in ["zebra", "config", "alpha"] {
+            modules.insert(
+                name,
+                Box::new(HealthModule {
+                    status: HealthStatus::healthy(),
+                }),
+            );
+        }
         let registry = ModuleRegistry { modules };
         let rows = registry.health_check_all().await;
-        assert_eq!(rows[0].0, "config"); // config first
-        assert_eq!(rows.last().unwrap().0, "memory"); // memory last
+        let names: Vec<&str> = rows.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["config", "alpha", "zebra"]);
         assert!(rows.iter().all(|(_, s)| s.healthy));
     }
 

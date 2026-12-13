@@ -1,7 +1,9 @@
 # ADR K003: Memory participates in cross-module `Searchable` trait (current-state GLOB)
 
-**Status:** Accepted (revised 2026-09-16 by [K005](K005-memory-module-deprecation.md) — module frozen, removal scheduled)
+**Status:** Superseded by [K006](K006-remove-memory-module.md) (2026-12-13, module removed in v0.21.0)
 **Date:** 2026-07-14
+
+> **Removed (2026-12-13):** The `memory` module this ADR describes **no longer exists** — it was deleted in v0.21.0 ([K006](K006-remove-memory-module.md)). Read this as the design record of a module that was built, frozen ([K005](K005-memory-module-deprecation.md)), and then removed.
 
 > **Update (2026-09-16):** The `memory` module is **frozen and scheduled for removal** in a later major version; see [K005](K005-memory-module-deprecation.md). The `MemorySearchProvider` is unchanged and memory facts (current state) still participate in `everyday search` exactly as described below — it remains the only unconditionally-registered provider, since it needs no configured account. Only the module's lifecycle status changed.
 

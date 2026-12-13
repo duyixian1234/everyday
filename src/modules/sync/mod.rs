@@ -1,7 +1,7 @@
 //! WebDAV device sync module ([D001](../../../docs/adr/D001-webdav-file-sync.md) – [D003](../../../docs/adr/D003-auto-sync-cli-boundary.md)).
 //!
-//! `everyday sync` bidirectionally syncs the five user data files
-//! (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db` / `memory.db` /
+//! `everyday sync` bidirectionally syncs the four user data files
+//! (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db` /
 //! `config.toml`) against a WebDAV directory (default: Jianguoyun). Derived
 //! caches (mail_cache / rss-items / timeline) are never synced.
 //!
@@ -13,7 +13,6 @@
 //! - Auto-sync (opt-in) pushes changed files after write commands; query
 //!   paths never sync ([L005](../../../docs/adr/L005-no-auto-sync.md) / [D003](../../../docs/adr/D003-auto-sync-cli-boundary.md)).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -32,7 +31,7 @@ use engine::{SyncAction, SyncFile, SyncOptions};
 
 /// One sync namespace's canonical remote names are derived from the config:
 /// every note/todo/bookmark account DB (with its `db_path` override resolved
-/// to a local path but the canonical remote name preserved), `memory.db`, and
+/// to a local path but the canonical remote name preserved) and
 /// `config.toml`. The manifest is **complete** — files whose local DB has not
 /// been created yet are still listed; the engine treats a missing local file
 /// as "pull if the remote has it, skip otherwise" (D002: a fresh device must
@@ -72,13 +71,6 @@ pub fn build_file_manifest(config: &Config) -> Result<Vec<SyncFile>> {
         }
     }
 
-    let data_dir = data_dir()?;
-    files.push(SyncFile {
-        local_path: data_dir.join("memory.db"),
-        remote_name: "memory.db".into(),
-        is_db: true,
-    });
-
     files.push(SyncFile {
         local_path: Config::config_path()?,
         remote_name: "config.toml".into(),
@@ -101,15 +93,10 @@ pub fn build_file_manifest(config: &Config) -> Result<Vec<SyncFile>> {
 /// **Derived caches are excluded on purpose**: `mail_cache.db`, `rss-items.db`,
 /// `timeline.db` and `cal-cache.db` are device-local and rebuildable from their
 /// source, so syncing them would only spread stale rows across devices. Only
-/// user-owned data (`bookmark`/`note`/`todo` DBs, `memory.db`) and
+/// user-owned data (`bookmark`/`note`/`todo` DBs) and
 /// `config.toml` travel.
 pub(crate) fn resolve_remote_target(config: &Config, remote_name: &str) -> Option<SyncFile> {
     match remote_name {
-        "memory.db" => data_dir().ok().map(|d| SyncFile {
-            local_path: d.join("memory.db"),
-            remote_name: remote_name.to_string(),
-            is_db: true,
-        }),
         "config.toml" => Config::config_path().ok().map(|p| SyncFile {
             local_path: p,
             remote_name: remote_name.to_string(),
@@ -165,11 +152,6 @@ fn account_db_override(config: &Config, module: &str, account: &str) -> Option<S
     }
 }
 
-/// `dirs::config_dir()/everyday` — where memory.db and the local DBs live.
-fn data_dir() -> Result<PathBuf> {
-    crate::util::db::everyday_dir()
-}
-
 /// True when the local `config.toml` parses to a shell — no non-webdav
 /// accounts at all. First sync then pulls instead of letting LWW clobber the
 /// remote config with a fresh empty template (D002).
@@ -195,7 +177,6 @@ pub fn is_write_action(module: &str, action: &str) -> bool {
     matches!(
         (module, action),
         ("bookmark", "add")
-            | ("memory", "add" | "delete")
             | ("note", "create" | "append" | "update")
             | ("todo", "add" | "start" | "complete" | "delete")
             | ("cal", "add" | "delete")
@@ -300,7 +281,7 @@ impl SyncModule {
 #[async_trait]
 impl Executor for SyncModule {
     fn description(&self) -> &'static str {
-        "Cross-device file sync via WebDAV (bookmark/note/todo/memory/config)."
+        "Cross-device file sync via WebDAV (bookmark/note/todo/config)."
     }
 
     fn module_arg_spec(&self) -> ModuleArgSpec {
@@ -472,8 +453,6 @@ mod tests {
     #[test]
     fn write_action_whitelist() {
         assert!(is_write_action("bookmark", "add"));
-        assert!(is_write_action("memory", "add"));
-        assert!(is_write_action("memory", "delete"));
         assert!(is_write_action("note", "create"));
         assert!(is_write_action("note", "append"));
         assert!(is_write_action("note", "update"));
@@ -481,7 +460,6 @@ mod tests {
         assert!(is_write_action("cal", "add"));
         assert!(is_write_action("config", "set"));
         // Read / query actions never auto-sync (L005).
-        assert!(!is_write_action("memory", "get"));
         assert!(!is_write_action("bookmark", "list"));
         assert!(!is_write_action("timeline", "sync"));
         assert!(!is_write_action("mail", "list"));
@@ -556,8 +534,7 @@ name = "not-created-yet"
             );
             assert!(entry.is_db);
         }
-        // memory.db + config.toml are always part of the namespace.
-        assert!(manifest.iter().any(|f| f.remote_name == "memory.db"));
+        // config.toml is always part of the namespace.
         assert!(manifest.iter().any(|f| f.remote_name == "config.toml"));
     }
 
@@ -570,11 +547,6 @@ name = "personal"
 "#,
         )
         .unwrap();
-
-        let mem = resolve_remote_target(&cfg, "memory.db").unwrap();
-        assert_eq!(mem.remote_name, "memory.db");
-        assert!(mem.is_db);
-        assert!(mem.local_path.to_string_lossy().ends_with("memory.db"));
 
         let cfg_f = resolve_remote_target(&cfg, "config.toml").unwrap();
         assert!(!cfg_f.is_db);
@@ -661,7 +633,7 @@ url = "https://hnrss.org/frontpage"
         crate::util::json_mode::set_json_mode(true);
         let actions = vec![
             SyncAction::Push {
-                name: "memory.db".into(),
+                name: "todo-personal.db".into(),
             },
             SyncAction::Pull {
                 name: "config.toml".into(),
@@ -690,7 +662,7 @@ url = "https://hnrss.org/frontpage"
                 assert_eq!(v["skipped"], 1);
                 assert_eq!(v["conflicts"], 1);
                 assert_eq!(v["first_sync"], "pull_all");
-                assert_eq!(v["files"][0]["name"], "memory.db");
+                assert_eq!(v["files"][0]["name"], "todo-personal.db");
                 assert_eq!(v["files"][0]["action"], "push");
                 assert_eq!(v["files"][2]["detail"], "unchanged");
                 assert_eq!(v["files"][3]["winner"], "local");
@@ -704,7 +676,7 @@ url = "https://hnrss.org/frontpage"
         crate::util::json_mode::set_json_mode(false);
         let actions = vec![
             SyncAction::Push {
-                name: "memory.db".into(),
+                name: "todo-personal.db".into(),
             },
             SyncAction::Pull {
                 name: "config.toml".into(),
@@ -713,7 +685,7 @@ url = "https://hnrss.org/frontpage"
         let out = render(&actions, "https://dav.example.com/everyday", None).unwrap();
         match out {
             Output::Text(t) => {
-                assert!(t.contains("push    memory.db"));
+                assert!(t.contains("push    todo-personal.db"));
                 assert!(t.contains("pull    config.toml"));
                 assert!(t.contains("summary: 1 pushed, 1 pulled, 0 skipped, 0 conflicts"));
             }

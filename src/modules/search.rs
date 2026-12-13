@@ -18,7 +18,6 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::error::{AgentError, Result};
 use crate::modules::bookmark::local as bookmark_local;
-use crate::modules::memory;
 use crate::modules::note::local as note_local;
 use crate::modules::timeline::parse_source_list;
 use crate::modules::todo::local as todo_local;
@@ -33,11 +32,12 @@ use crate::util::datetime::parse_since;
 const DEFAULT_GLOBAL_LIMIT: usize = 20;
 
 /// Modules searchable (mail joined in v1.1, see ADR S007 — it queries the
-/// local envelope cache rather than IMAP `SEARCH`; memory joined in v1.2,
-/// see ADR K003 — single global provider over the current-state view).
+/// local envelope cache rather than IMAP `SEARCH`).
 /// See [S005](../../docs/adr/S005-time-semantics-scope.md).
-pub const SEARCHABLE_MODULES: &[&str] =
-    &["note", "todo", "bookmark", "rss", "cal", "mail", "memory"];
+///
+/// `memory` was a member until v0.21.0 removed that module
+/// ([K006](../../docs/adr/K006-remove-memory-module.md)).
+pub const SEARCHABLE_MODULES: &[&str] = &["note", "todo", "bookmark", "rss", "cal", "mail"];
 
 pub struct SearchModule {
     config: Arc<Config>,
@@ -120,10 +120,6 @@ impl ConfigSearchBackend {
             // all accounts (local-first, see ADR S007).
             reg.register(Arc::new(email::MailSearchProvider::new()));
         }
-        // Memory is single-instance (K004); register unconditionally.
-        // Empty database just yields zero hits — no reason to gate on
-        // config presence.
-        reg.register(memory::search_provider());
         reg
     }
 }
@@ -153,7 +149,7 @@ pub fn for_config(config: &Arc<Config>) -> Box<dyn SearchBackend> {
 #[async_trait]
 impl Executor for SearchModule {
     fn description(&self) -> &'static str {
-        "Cross-module unified search: query note / todo / bookmark / rss / cal / mail / memory in one shot."
+        "Cross-module unified search: query note / todo / bookmark / rss / cal / mail in one shot."
     }
 
     fn module_arg_spec(&self) -> crate::modules::ModuleArgSpec {
@@ -161,7 +157,7 @@ impl Executor for SearchModule {
         static QUERY_ARGS: &[ArgSpec] = &[
             flag!(
                 "module",
-                "模块过滤：note,todo,bookmark,rss,cal,mail,memory（逗号分隔）"
+                "模块过滤：note,todo,bookmark,rss,cal,mail（逗号分隔）"
             ),
             flag!("since", "相对起点：YYYY-MM-DD 或 30m/2h/1d/7d"),
             flag!("limit", "全局条数上限（默认 20）"),
@@ -335,24 +331,35 @@ mod tests {
         crate::util::args::ParsedArgs::from_argv(argv, &[])
     }
 
-    /// Build a ConfigSearchBackend with an empty config; memory is registered
-    /// unconditionally (single-instance, see K004) so the registry is
-    /// not empty — only the account-bound providers are absent.
+    /// An empty config registers no providers at all.
+    ///
+    /// Until v0.21.0 this asserted the opposite: `memory` was the only
+    /// unconditionally-registered provider, so the registry was never empty
+    /// under a default config ([K006](../../docs/adr/K006-remove-memory-module.md)).
+    /// Now every provider is account- or feed-bound, so an empty config yields
+    /// an empty registry — and `query` must handle that (a query with no
+    /// providers returns no hits, not an error).
     #[test]
-    fn build_registry_empty_config() {
+    fn build_registry_empty_config_has_no_providers() {
         let cfg = Arc::new(Config::default());
         let backend = ConfigSearchBackend { config: cfg };
         let reg = backend.build_registry();
         let mods = reg.modules();
-        // memory is single-instance; it should always be present.
-        assert!(mods.contains(&"memory"));
-        // account-bound providers should NOT be present (no accounts).
-        assert!(!mods.contains(&"note"));
-        assert!(!mods.contains(&"todo"));
-        assert!(!mods.contains(&"bookmark"));
-        assert!(!mods.contains(&"cal"));
-        assert!(!mods.contains(&"mail"));
-        assert!(!mods.contains(&"rss"));
+        assert!(mods.is_empty(), "empty config yielded providers: {mods:?}");
+    }
+
+    /// A query against an empty registry returns zero hits rather than erroring:
+    /// "no providers ran" must not be confused with "every provider failed".
+    #[tokio::test]
+    async fn query_with_no_providers_returns_no_hits() {
+        let cfg = Config::default();
+        let reg = SearchRegistry::new();
+        let outcome = reg
+            .query(&SearchQuery::new("anything"), &cfg, &[], 20)
+            .await
+            .expect("an empty registry is not an error");
+        assert!(outcome.hits.is_empty());
+        assert!(outcome.warnings.is_empty());
     }
 
     /// A configured local note account yields one note provider.

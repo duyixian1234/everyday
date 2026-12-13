@@ -16,7 +16,7 @@ use crate::error::{AgentError, Result};
 /// One remote file's metadata, from a PROPFIND or PUT response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEntry {
-    /// File basename (e.g. `memory.db`).
+    /// File basename (e.g. `todo-personal.db`).
     pub name: String,
     /// Server ETag (opaque content fingerprint; weak for some servers).
     pub etag: Option<String>,
@@ -374,9 +374,12 @@ mod tests {
 
     #[test]
     fn basename_strips_directory_and_trailing_slash() {
-        assert_eq!(basename("/dav/everyday/memory.db"), "memory.db");
+        assert_eq!(
+            basename("/dav/everyday/todo-personal.db"),
+            "todo-personal.db"
+        );
         assert_eq!(basename("/dav/everyday/"), "everyday");
-        assert_eq!(basename("memory.db"), "memory.db");
+        assert_eq!(basename("todo-personal.db"), "todo-personal.db");
     }
 
     #[test]
@@ -400,7 +403,7 @@ mod tests {
     <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
   </D:response>
   <D:response>
-    <D:href>/dav/everyday/memory.db</D:href>
+    <D:href>/dav/everyday/todo-personal.db</D:href>
     <D:propstat>
       <D:prop>
         <D:getetag>"abc123"</D:getetag>
@@ -417,7 +420,10 @@ mod tests {
         // The collection entry (the directory itself) is filtered out, so only
         // the two files remain.
         assert_eq!(entries.len(), 2);
-        let mem = entries.iter().find(|e| e.name == "memory.db").unwrap();
+        let mem = entries
+            .iter()
+            .find(|e| e.name == "todo-personal.db")
+            .unwrap();
         assert_eq!(mem.etag.as_deref(), Some("\"abc123\""));
         assert_eq!(
             mem.last_modified.as_deref(),

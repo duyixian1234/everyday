@@ -32,7 +32,7 @@ use super::state::SyncState;
 pub struct SyncFile {
     /// Local filesystem path.
     pub local_path: PathBuf,
-    /// Canonical remote name (no path separators; e.g. `memory.db`).
+    /// Canonical remote name (no path separators; e.g. `todo-personal.db`).
     pub remote_name: String,
     /// SQLite DB (needs a VACUUM INTO snapshot) vs plain text.
     pub is_db: bool,
@@ -464,7 +464,7 @@ fn replace_local(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Conflict-copy name: `<stem>.conflict-<UTCts>.<ext>` — the original
 /// extension stays at the end so the copy is still recognizable as a DB or
-/// TOML file (`memory.db` → `memory.conflict-20260809T120000Z.db`,
+/// TOML file (`todo-personal.db` → `todo-personal.conflict-20260809T120000Z.db`,
 /// `config.toml` → `config.conflict-20260809T120000Z.toml`).
 fn conflict_name_for(remote_name: &str, ts: &str) -> String {
     match remote_name.rsplit_once('.') {
@@ -722,8 +722,8 @@ mod tests {
         let mut state = SyncState::default();
         let files = vec![
             SyncFile {
-                local_path: d.join("memory.db"),
-                remote_name: "memory.db".into(),
+                local_path: d.join("todo-personal.db"),
+                remote_name: "todo-personal.db".into(),
                 is_db: false,
             },
             SyncFile {
@@ -740,14 +740,14 @@ mod tests {
             .unwrap()
             .actions;
         assert_eq!(actions.len(), 2);
-        assert_kind(&actions, "memory.db", "push");
+        assert_kind(&actions, "todo-personal.db", "push");
         assert_kind(&actions, "config.toml", "push");
         assert_eq!(
-            c.files.lock().unwrap().get("memory.db").unwrap(),
+            c.files.lock().unwrap().get("todo-personal.db").unwrap(),
             b"mem-data"
         );
         assert_eq!(state.remote_url, URL);
-        assert!(state.files["memory.db"].local_hash.is_some());
+        assert!(state.files["todo-personal.db"].local_hash.is_some());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -755,7 +755,7 @@ mod tests {
     async fn first_sync_remote_full_shell_config_pulls_all() {
         let d = tmp_workdir("first-pull");
         let c = MockWebdavClient::default();
-        c.seed("memory.db", b"remote-mem");
+        c.seed("todo-personal.db", b"remote-mem");
         c.seed("config.toml", b"remote-cfg");
         // A remote DB that has no local counterpart at all — the fresh-device
         // pull set comes from the remote listing, not from the local manifest
@@ -764,8 +764,8 @@ mod tests {
         let mut state = SyncState::default();
         let files = vec![
             SyncFile {
-                local_path: d.join("memory.db"),
-                remote_name: "memory.db".into(),
+                local_path: d.join("todo-personal.db"),
+                remote_name: "todo-personal.db".into(),
                 is_db: false,
             },
             SyncFile {
@@ -783,7 +783,7 @@ mod tests {
             .unwrap()
             .actions;
         assert_eq!(actions.len(), 3);
-        assert_kind(&actions, "memory.db", "pull");
+        assert_kind(&actions, "todo-personal.db", "pull");
         assert_kind(&actions, "config.toml", "pull");
         assert_kind(&actions, "note-personal.db", "pull");
         assert_eq!(std::fs::read(&files[0].local_path).unwrap(), b"remote-mem");
@@ -800,11 +800,11 @@ mod tests {
     async fn first_sync_both_sides_real_data_uses_lww() {
         let d = tmp_workdir("first-lww");
         let c = MockWebdavClient::with_last_modified("Sun, 09 Aug 2026 12:00:00 GMT");
-        c.seed("memory.db", b"remote-mem");
+        c.seed("todo-personal.db", b"remote-mem");
         let mut state = SyncState::default();
         let files = vec![SyncFile {
-            local_path: d.join("memory.db"),
-            remote_name: "memory.db".into(),
+            local_path: d.join("todo-personal.db"),
+            remote_name: "todo-personal.db".into(),
             is_db: false,
         }];
         text_file(&files[0].local_path, "local-mem");
@@ -813,9 +813,9 @@ mod tests {
             .await
             .unwrap()
             .actions;
-        assert_kind(&actions, "memory.db", "conflict");
+        assert_kind(&actions, "todo-personal.db", "conflict");
         // Conflict copy exists locally and remotely.
-        let conflict = format!("memory.conflict-{NOW_COMPACT}.db");
+        let conflict = format!("todo-personal.conflict-{NOW_COMPACT}.db");
         assert!(d.join(&conflict).exists(), "local conflict copy missing");
         assert!(
             c.files.lock().unwrap().contains_key(&conflict),
@@ -966,12 +966,12 @@ mod tests {
     async fn conflict_local_wins_preserves_remote_copy() {
         let d = tmp_workdir("conflict-local");
         let c = MockWebdavClient::with_last_modified("Sun, 09 Aug 2026 12:00:00 GMT");
-        text_file(&d.join("memory.db"), "local-newer");
-        c.seed("memory.db", b"remote-older");
+        text_file(&d.join("todo-personal.db"), "local-newer");
+        c.seed("todo-personal.db", b"remote-older");
         let mut state = SyncState {
             remote_url: URL.into(),
             files: [(
-                "memory.db".to_string(),
+                "todo-personal.db".to_string(),
                 super::super::state::FileState {
                     local_hash: Some("stale".into()),
                     remote_etag: Some("stale".into()),
@@ -982,8 +982,8 @@ mod tests {
             .collect(),
         };
         let files = vec![SyncFile {
-            local_path: d.join("memory.db"),
-            remote_name: "memory.db".into(),
+            local_path: d.join("todo-personal.db"),
+            remote_name: "todo-personal.db".into(),
             is_db: false,
         }];
         // Make local mtime newer than the remote Last-Modified.
@@ -1002,8 +1002,8 @@ mod tests {
             .await
             .unwrap()
             .actions;
-        assert_kind(&actions, "memory.db", "conflict");
-        let conflict = format!("memory.conflict-{NOW_COMPACT}.db");
+        assert_kind(&actions, "todo-personal.db", "conflict");
+        let conflict = format!("todo-personal.conflict-{NOW_COMPACT}.db");
         assert_eq!(std::fs::read(d.join(&conflict)).unwrap(), b"remote-older");
         assert_eq!(
             c.files.lock().unwrap().get(&conflict).unwrap(),
@@ -1018,12 +1018,12 @@ mod tests {
     async fn conflict_remote_wins_preserves_local_copy() {
         let d = tmp_workdir("conflict-remote");
         let c = MockWebdavClient::with_last_modified("Sun, 09 Aug 2026 12:00:00 GMT");
-        text_file(&d.join("memory.db"), "local-older");
-        c.seed("memory.db", b"remote-newer");
+        text_file(&d.join("todo-personal.db"), "local-older");
+        c.seed("todo-personal.db", b"remote-newer");
         let mut state = SyncState {
             remote_url: URL.into(),
             files: [(
-                "memory.db".to_string(),
+                "todo-personal.db".to_string(),
                 super::super::state::FileState {
                     local_hash: Some("stale".into()),
                     remote_etag: Some("stale".into()),
@@ -1034,8 +1034,8 @@ mod tests {
             .collect(),
         };
         let files = vec![SyncFile {
-            local_path: d.join("memory.db"),
-            remote_name: "memory.db".into(),
+            local_path: d.join("todo-personal.db"),
+            remote_name: "todo-personal.db".into(),
             is_db: false,
         }];
         // Keep local mtime older than the remote Last-Modified (default file
@@ -1054,8 +1054,8 @@ mod tests {
             .await
             .unwrap()
             .actions;
-        assert_kind(&actions, "memory.db", "conflict");
-        let conflict = format!("memory.conflict-{NOW_COMPACT}.db");
+        assert_kind(&actions, "todo-personal.db", "conflict");
+        let conflict = format!("todo-personal.conflict-{NOW_COMPACT}.db");
         assert_eq!(std::fs::read(d.join(&conflict)).unwrap(), b"local-older");
         assert_eq!(
             c.files.lock().unwrap().get(&conflict).unwrap(),
@@ -1135,12 +1135,12 @@ mod tests {
     async fn force_uploads_local_and_pulls_remote_only() {
         let d = tmp_workdir("force");
         let c = MockWebdavClient::default();
-        text_file(&d.join("memory.db"), "local-data");
+        text_file(&d.join("todo-personal.db"), "local-data");
         c.seed("remote-only.db", b"remote-data");
         let mut state = SyncState {
             remote_url: URL.into(),
             files: [(
-                "memory.db".to_string(),
+                "todo-personal.db".to_string(),
                 super::super::state::FileState {
                     local_hash: Some("stale".into()),
                     remote_etag: Some("stale".into()),
@@ -1152,8 +1152,8 @@ mod tests {
         };
         let files = vec![
             SyncFile {
-                local_path: d.join("memory.db"),
-                remote_name: "memory.db".into(),
+                local_path: d.join("todo-personal.db"),
+                remote_name: "todo-personal.db".into(),
                 is_db: false,
             },
             SyncFile {
@@ -1166,10 +1166,10 @@ mod tests {
             .await
             .unwrap()
             .actions;
-        assert_kind(&actions, "memory.db", "push");
+        assert_kind(&actions, "todo-personal.db", "push");
         assert_kind(&actions, "remote-only.db", "pull");
         assert_eq!(
-            c.files.lock().unwrap().get("memory.db").unwrap(),
+            c.files.lock().unwrap().get("todo-personal.db").unwrap(),
             b"local-data"
         );
         assert_eq!(std::fs::read(&files[1].local_path).unwrap(), b"remote-data");

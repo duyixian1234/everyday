@@ -1,6 +1,6 @@
 # ADR K005: Deprecate the memory module — frozen, export-then-remove
 
-**Status:** Accepted
+**Status:** Accepted (executed 2026-12-13 by [K006](K006-remove-memory-module.md) — module removed in v0.21.0)
 **Date:** 2026-09-16
 
 ## Context

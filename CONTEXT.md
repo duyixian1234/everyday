@@ -8,7 +8,7 @@
 ## 核心概念
 
 ### 日期序号 ID（date-seq id）
-本地实体主键标识，形如 `{模块前缀}{YYYYMMDD}-{PID}-{当日序号}`（如 `n20260814-1a2b-001` = "2026-08-14 当天进程 1a2b 创建的第 1 条笔记"）。模块前缀：`n`（note）/ `t`（todo）/ `b`（bookmark）/ `m`（memory）/ `ev`（timeline 事件）/ `mc`（email cache）/ `ri`（rss）/ `tk`（task run）。`YYYYMMDD` 为创建时刻的**本地时区自然日**；序号为当日该前缀独立从 `001` 起算（超出 999 自然扩展位数）；**PID 段（hex）保证跨进程唯一**——CLI 每次命令都是新进程，无 PID 段时同一天第二次写同前缀必然撞号（SQLite 主键兜底会直接报错）。新格式（v0.17.1 起）与旧格式（`{前缀}{纳秒hex}-{PID}-{计数器}`）共存，均为合法 id；引用一律按精确字符串匹配。见 [R021](docs/adr/R021-date-sequence-id.md)。
+本地实体主键标识，形如 `{模块前缀}{YYYYMMDD}-{PID}-{当日序号}`（如 `n20260814-1a2b-001` = "2026-08-14 当天进程 1a2b 创建的第 1 条笔记"）。模块前缀：`n`（note）/ `t`（todo）/ `b`（bookmark）/ `ev`（timeline 事件）/ `mc`（email cache）/ `ri`（rss）/ `tk`（task run）。`m` 前缀随 memory 模块于 v0.21.0 停用（[K006](docs/adr/K006-remove-memory-module.md)）。`YYYYMMDD` 为创建时刻的**本地时区自然日**；序号为当日该前缀独立从 `001` 起算（超出 999 自然扩展位数）；**PID 段（hex）保证跨进程唯一**——CLI 每次命令都是新进程，无 PID 段时同一天第二次写同前缀必然撞号（SQLite 主键兜底会直接报错）。新格式（v0.17.1 起）与旧格式（`{前缀}{纳秒hex}-{PID}-{计数器}`）共存，均为合法 id；引用一律按精确字符串匹配。见 [R021](docs/adr/R021-date-sequence-id.md)。
 
 ### Task（用户自定义任务）
 `[tasks.<name>]` 中的一条命名命令定义。`command` 是直接启动的可执行文件或路径，
@@ -164,106 +164,18 @@ TimelineModule 实现 `Executor`，注册到 `ModuleRegistry`。`name()` = `"tim
 
 ---
 
-## Memory
+## Memory（已于 v0.21.0 移除）
 
-> Agent 的私人结构化事实笔记本。与 Timeline（时间戳事件）和 Note（自由文本）正交——本节定义"无时间点的稳定事实"领域。
-> 设计决策见 [`docs/adr/K001`](docs/adr/K001-memory-module.md) – [`K004`](docs/adr/K004-memory-single-instance.md)。
-> **本模块已冻结并排期移除（[K005](docs/adr/K005-memory-module-deprecation.md)）**：现有动作行为不变、继续可用，但不再演进；`everyday memory export` 是移除前的数据出口。本节术语描述的是**仍在运行的代码**，不是现行演进方向。
+`memory` 模块在 v0.21.0 被**删除**（[K006](docs/adr/K006-remove-memory-module.md)），此前于 v0.19.0 冻结（[K005](docs/adr/K005-memory-module-deprecation.md)）。`everyday memory <action>` 不再存在，8 个动作（`add` / `get` / `relation` / `list` / `delete` / `graph` / `history` / `export`）与 `memory_*` MCP tool 一并消失；`everyday search --module memory` 也不再是合法过滤值。
 
-### Memory
-Memory 模块（`everyday memory <action>`）存储 agent 关于 user / project / world 的稳定结构化事实——偏好、关系、项目元数据、技术知识。本地 SQLite 单实例，无外部协议、无凭证、无网络；与 Timeline（"X 在 T 时刻发生"）和 Note（"以下是一段散文"）形成三分天下。模块已冻结（[K005](docs/adr/K005-memory-module-deprecation.md)）。
+**领域边界没有消失，只是不再由独立模块承载。** 原三分天下现在落到两个模块上：
 
-### Triple（三元组）
-单个 memory 事实，形如 `(subject, predicate, object)`。例如 `(user, prefers, rust)`。三个 TEXT 字段；与 RDF / SPARQL 无关系。
+- **有确定时刻 T、过了 T 即成历史** → `timeline`（事件日志）
+- **跨时间稳定、且是给人读的散文** → `note`
 
-### Memory row
-`memory` 表的一行：`id`（TEXT 日期序号 ID 主键）、`subject` / `predicate` / `object`（NOT NULL TEXT）、`confidence`（REAL ∈ [0.0, 1.0]，默认 1.0）、`source`（TEXT 自由 provenance 标签，可空）、`created_at`（RFC3339 UTC 毫秒精度）、`deleted_at`（RFC3339 UTC，软删除标记，可空）。无复合自然键；幂等完全由 agent 自己负责。
+原 `memory` 想承载的"跨时间稳定的事实"没有第三种归宿：实践中 agent 的上下文窗口与 `note` 已覆盖同一片地面，而这正是 K005 判定该模块没有消费者的理由（见 [K005](docs/adr/K005-memory-module-deprecation.md) §Context）。
 
-### Current state（当前态）
-对每个 `(subject, predicate, object)`，取 `MAX(created_at) WHERE deleted_at IS NULL` 的那一行。所有读命令（`get` / `relation` / `list` / `graph`）默认走当前态视图。`memory history` 是 v1 唯一返回全历史（含 deleted 行）的命令。当前态视图以 SQLite 3.25+ 窗口函数 `ROW_NUMBER() OVER (PARTITION BY subject, predicate, object ORDER BY created_at DESC)` 实现。
-
-### Append-only versions
-数据模型是 **append-only**——同一三元组再次 `add` 创建新行（新 `id`、新 `created_at`），旧行保留；当前态视图自动选最新。与项目 append-only 哲学一致（[L001](docs/adr/L001-append-only-event-log.md)），支持 agent 自省（"我曾认为 X，现在 Y，留痕可查"）。
-
-### Soft delete
-`memory delete <S> <P> <O>` 将**当前态行**（即 `MAX(created_at) WHERE deleted_at IS NULL AND (s,p,o) = (?,?,?)` 那一行）的 `deleted_at` 设为 `now()`。已删除当前态再次 delete → `AgentError::InvalidArgument("already deleted")`。删除不存在的当前态 → `AgentError::InvalidArgument("triple not found or already deleted")`。已删行保留在表中，所有当前态查询默认过滤；`memory history` 始终返回全量。
-
-### Resurrection（复活）
-delete 后再 add 同一三元组 → 新行（`deleted_at` NULL），append-only 历史自然形成：原行（带 `deleted_at`）+ 复活行（`created_at` 更新）。v1 不提供独立的 `undelete-by-id` 命令——`add` 即复活动词。
-
-### Confidence
-`REAL ∈ [0.0, 1.0]`，越界 → `AgentError::InvalidArgument`。默认 1.0（"agent 没指定 = 完全置信"）。Confidence 演进通过 append-only 版本记录：`(user, prefers, java, 0.5, conv, T1)` → `(user, prefers, rust, 0.9, explicit, T2)`，`memory get user` 返回 T2 行，`memory history user prefers rust` 返回空（object 不同），agent 通过 subject + 时间窗查询可还原完整时间线。
-
-### Source
-自由文本 provenance 标签：`conversation` / `explicit` / `inferred` / `user_correction` 等，agent 自填。**不约束**——agent 决定词汇表。供 agent 后续过滤（"只信 `explicit` 来源"）。
-
-### Storage location
-`~/.config/everyday/memory.db`——独立 SQLite 文件，**不**与 `timeline.db` / `mail_cache.db` 共享。理由：写入模型不同（append-only triples vs append-only events vs append-only envelopes）、失败域独立、迁移节奏不同。详见 [K004](docs/adr/K004-memory-single-instance.md) 与 [K001](docs/adr/K001-memory-module.md) §Storage。
-
-### No account column
-Memory 单实例全局，无 `account` 列。多 agent 隔离靠 subject 命名约定（见下）。`auth` 模块**不**被 memory 调用——无 `everyday auth login --module memory`。
-
-### Subject naming convention（写进 skill.md，不强制）
-推荐的 subject 形式：`domain:entity` 或层级 `domain:subdomain:entity`。例：`user` / `project-everyday` / `tech:rust` / `agent:self` / `team:backend:alice`。程序不解析、不校验——agent 自治。比 schema 加 `account` 列灵活：可任意粒度（per-user、per-project、per-team、per-domain），跨 agent 共享 facts 不冲突。
-
-### Schema
-```
-memory(
-    id          TEXT PRIMARY KEY,           -- 日期序号 ID
-    subject     TEXT NOT NULL,
-    predicate   TEXT NOT NULL,
-    object      TEXT NOT NULL,
-    confidence  REAL NOT NULL DEFAULT 1.0,  -- [0.0, 1.0]
-    source      TEXT,                       -- 自由文本 provenance
-    created_at  TEXT NOT NULL,              -- RFC3339 UTC 毫秒
-    deleted_at  TEXT                        -- RFC3339 UTC，软删除
-)
-ix_memory_spo_created        (subject, predicate, object, created_at DESC)
-ix_memory_subject_created    (subject, created_at DESC)
-ix_memory_subject_predicate  (subject, predicate, created_at DESC)
-ix_memory_created_at         (created_at DESC)
-```
-
-### Graph query（memory graph）
-`memory graph <SUBJECT> [--depth N] [--include-deleted]`——顺向 BFS（subject → object），depth 默认 2、最大 5；操作当前态（`deleted_at IS NULL` 默认过滤，`--include-deleted` 显示）；环检测用 visited set；文本输出 markdown 缩进列表，JSON 输出嵌套树。详见 [K002](docs/adr/K002-memory-graph-query.md)。
-
-### Searchable 集成
-Memory 实现 `Searchable` trait，参与 `everyday search` 跨模块聚合。当前态 `(subject OR predicate OR object)` 三字段 GLOB 匹配；`Hit.id = "memory:<row_id>"`，`Hit.title = "{s} {p} {o}"`，`Hit.snippet = ""`；与 [S003](docs/adr/S003-query-semantics.md) token 语义 + [R008](docs/adr/R008-sql-glob-not-like.md) GLOB 约定一致。详见 [K003](docs/adr/K003-memory-searchable.md)。
-
-### Boundary: memory vs timeline vs note
-- **timeline** = 时间戳事件（"X 在 T 发生"）——append-only 事件日志
-- **memory** = 跨时间稳定事实（"X 是 Y"）——append-only 三元组库
-- **note** = 可读文本（"以下是散文"）——本地 Markdown/散文
-
-判定问题："这条信息有没有确定的时刻 T，过了 T 它就成历史？" 有 → timeline；没有 → memory。内容是不是给人读的散文？是 → note。
-
-### v1 命令集（8）
-`add` / `get` / `relation` / `list` / `delete` / `graph` / `history` / `export`。详见 [K001](docs/adr/K001-memory-module.md) §v1 commands（前 7 个）与 [K005](docs/adr/K005-memory-module-deprecation.md)（`export`）。
-
-### Semantic correctness
-程序**不**校验三元组的语义合法性（predicate 是否"事实形"、object 是否合理等）——这是 agent 的责任。规则写进 `skills/everyday-cli/references/MEMORY.md`，不在代码层强制。用户原话："memory 是由具体的 agent 发起的，不应在程序中限制"。
-
-### 错误模型
-不开新 `AgentError` 变体，全部走现有 `InvalidArgument` / `Io`：
-- confidence 越界 → `InvalidArgument`
-- depth 越界（< 1 或 > 5）→ `InvalidArgument`
-- delete 不存在 / 已删除的当前态 → `InvalidArgument`
-- SQLite IO 失败 → `Io`
-
-`export` 不新增错误路径：空库是合法完整状态，返回 `count: 0`。
-
-### Export（导出信封）
-`everyday memory export` —— 把**整张 `memory` 表**（非 `current_state_view`）导出为单个 JSON 文档，因此历史版本与软删除行都在其中；这是唯一能取出视图所隐藏数据的动作。信封 `{export_version, exported_at, count, facts[]}`，`export_version` 是承重字段（没有它，未来读者无法判断归档文档的形状）。恒定输出 JSON、不受全局 `--json` 影响；按 `id` 排序——**该顺序稳定可复现，但不是时间顺序**（日期序号 ID 的 hex PID 段不补零，且旧格式 id 自成一段），需要时间序请自行按 `created_at` 排序或改用 `history`。**无 `import`**。详见 [K005](docs/adr/K005-memory-module-deprecation.md)。
-
-### Deferred to v2（已取消）
-下列项**不会实现**——模块已冻结（[K005](docs/adr/K005-memory-module-deprecation.md)），"延后"实为取消：
-- `memory undelete-by-id <id>` — 按 row id 精确复活特定历史行（区别于"add 新版本"）
-- `memory search <query>` — embedding 语义检索
-- `memory merge <S> <P>` — 冲突事实合并
-- `memory expire <S> <P> <O> --ttl DURATION` — TTL 自动过期
-- `memory cleanup` — 物理 GC `deleted_at IS NOT NULL` 行
-- `memory stats` — 库规模 / 分布指标
-- 多实例 / per-agent partition（若 v1 单实例被证不足）
+> 移除前的数据出口是 `everyday memory export`，产物为 `{export_version, exported_at, count, facts[]}` 的自描述 JSON。该动作现已不存在，**升级后无法再导出**；恢复旧 `memory.db` 只能手工用 `sqlite3` 打开。设计记录见 [K001](docs/adr/K001-memory-module.md) – [K004](docs/adr/K004-memory-single-instance.md)（均已 Superseded）。
 
 ---
 
@@ -486,7 +398,7 @@ mail 需要 `gc` 是因为追加策略会产生幽灵行；快照替换结构上
 `everyday sync` 命令实现的跨设备**文件级**同步：将本机数据文件与 WebDAV 服务器双向对齐。与 Timeline 的 `sync`（provider 拉取事件写日志）**同名不同义**——后者是"源 → 本地"增量事件拉取；Sync 是"本地数据文件快照上传/下载"。共同点：显式命令触发，查询路径永不自动触发（延续 L005 精神）。
 
 ### 同步范围（Sync Scope）
-参与同步的 5 个文件：`bookmark-<account>.db` / `memory.db` / `note-<account>.db` / `todo-<account>.db` 与 `config.toml`。派生缓存（mail_cache.db / rss-items.db / timeline.db / ops-log.db）**不参与**——可从源端重建，同步只会制造冲突。
+参与同步的 4 个文件：`bookmark-<account>.db` / `note-<account>.db` / `todo-<account>.db` 与 `config.toml`。派生缓存（mail_cache.db / rss-items.db / timeline.db / ops-log.db）**不参与**——可从源端重建，同步只会制造冲突。
 
 ### WebDAV 目标（WebDAV Target）
 RFC 4918 WebDAV 服务器上的远程目录（默认坚果云 `dav.jianguoyun.com`）。账户结构 `[[webdav.accounts]]`（name / url / username），应用密码存 keyring（`everyday/webdav/<account>`），config 只存地址与用户名。

@@ -1,7 +1,9 @@
 # ADR K002: Memory graph query — forward-only recursive traversal on current state
 
-**Status:** Accepted (revised 2026-09-16 by [K005](K005-memory-module-deprecation.md) — module frozen, removal scheduled)
+**Status:** Superseded by [K006](K006-remove-memory-module.md) (2026-12-13, module removed in v0.21.0)
 **Date:** 2026-07-14
+
+> **Removed (2026-12-13):** The `memory` module this ADR describes **no longer exists** — it was deleted in v0.21.0 ([K006](K006-remove-memory-module.md)). Read this as the design record of a module that was built, frozen ([K005](K005-memory-module-deprecation.md)), and then removed.
 
 > **Update (2026-09-16):** The `memory` module is **frozen and scheduled for removal** in a later major version; see [K005](K005-memory-module-deprecation.md). `memory graph` is unchanged and still behaves exactly as described below — forward-only BFS on current state, depth default 2 / max 5, cycle detection via a visited set. Only the module's lifecycle status changed.
 

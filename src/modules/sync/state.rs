@@ -95,7 +95,7 @@ mod tests {
             ..Default::default()
         };
         s.files.insert(
-            "memory.db".into(),
+            "todo-personal.db".into(),
             FileState {
                 local_hash: Some("abc".into()),
                 remote_etag: Some("\"xyz\"".into()),

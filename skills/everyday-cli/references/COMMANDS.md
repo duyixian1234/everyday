@@ -25,10 +25,10 @@ Verify with `everyday --version`. Per-platform extraction steps are in the repo 
 | `bookmark` | ✅ Complete | Local SQLite bookmarks: add / list / search |
 | `auth` | ✅ Complete (v0.8.0) | login / logout / verify / list — consolidated credential lifecycle for all modules |
 | `timeline` | ✅ Complete (v0.5.0) | Unified event log aggregating mail / cal / rss + local note / todo / bookmark activity. Preset windows (`today` / `yesterday` / `week` / `month`) plus `--from` / `--to` absolute windows and `--since` sliding-window start (date or `30m` / `2h` / `1d` / `7d`). v0.6.1 修复 `--from` 单独给定被静默回退 preset 的问题 |
-| `memory` | ✅ Complete (v0.10.0) | Single-instance append-only `(subject, predicate, object)` triple notebook with `--confidence` / `--source` metadata; soft delete + full version history; forward-only BFS graph (depth 1..=5); participates in `everyday search`. No `account` column, no `auth` module touch. Storage at `~/.config/everyday/memory.db` |
-| `search` | ✅ Complete (v0.7.0; v0.9.0 +mail, v0.10.0 +memory) | Cross-module unified search fan-out: `everyday search query "<q>" [--module a,b,c] [--since 7d] [--limit N]`. Modules: `note` / `todo` / `bookmark` / `rss` / `cal` / `mail` (local envelope cache) / `memory` (current-state view) |
+| ~~`memory`~~ | ❌ **Removed (v0.21.0)** | Was a single-instance append-only `(subject, predicate, object)` notebook. Deleted per [K006](../../../docs/adr/K006-remove-memory-module.md) after the v0.19.0 freeze ([K005](../../../docs/adr/K005-memory-module-deprecation.md)). Use `note` for prose, `timeline` for timestamped events |
+| `search` | ✅ Complete (v0.7.0; v0.9.0 +mail; v0.21.0 −memory) | Cross-module unified search fan-out: `everyday search query "<q>" [--module a,b,c] [--since 7d] [--limit N]`. Modules: `note` / `todo` / `bookmark` / `rss` / `cal` / `mail` (local envelope cache) |
 | `health` | ✅ Complete (v0.11.0) | Root-level ops command (not a module): runs every module's local-only `health_check`, one row per module. Exit 0 when all healthy, 1 when any degraded. JSON = array of `{module, healthy, detail}` |
-| `sync` | ✅ Complete (v0.13.0) | Cross-device **file-level** sync to a WebDAV directory (default Jianguoyun): 4 user DBs (bookmark/note/todo/memory) + config.toml. Snapshot + SHA-256 change detection, LWW conflicts with dual `.conflict-<UTC ts>` copies, first-sync direction auto-detection, `--push-only` / `--pull-only` / `--force`, opt-in `auto_sync` after write commands (D003). Auth via `everyday auth login --module webdav --account <name>` (application password → keyring). Design: D001–D003 |
+| `sync` | ✅ Complete (v0.13.0) | Cross-device **file-level** sync to a WebDAV directory (default Jianguoyun): 3 user DBs (bookmark/note/todo) + config.toml. Snapshot + SHA-256 change detection, LWW conflicts with dual `.conflict-<UTC ts>` copies, first-sync direction auto-detection, `--push-only` / `--pull-only` / `--force`, opt-in `auto_sync` after write commands (D003). Auth via `everyday auth login --module webdav --account <name>` (application password → keyring). Design: D001–D003 |
 | `mcp` | ✅ Complete (v0.15.0) | everyday as an **MCP server** over stdio (rmcp 3.x): every `(module, action)` is projected into a tool `<module>_<action>` (schemas from `module_arg_spec`, single source of truth). `serve` blocks until stdin EOF; `tools` prints the projected list + JSON Schemas. MCP clients connect via `{"mcpServers":{"everyday":{"command":"everyday","args":["mcp","serve"]}}}`. Design: F014 |
 | `task` | ✅ Complete (F017) | Named no-shell commands: add / run / list / remove / history; process-tree timeout; 64 KiB-per-stream capture; SQLite audit history; five-field cron via daemon's independent scheduler loop |
 | `daemon` | ✅ Complete (F016) | Resident auto-sync process: `run` (foreground; `--once` for a single cycle, `--sources mail,rss` to override the whitelist) and `status` (running / last cycle / per-source results). The only role allowed to pull periodically; queries stay SQLite-only (L005). No `start`/`stop`/daemonize — an OS service manager (nssm / launchd / systemd) supervises the foreground process |
@@ -73,7 +73,7 @@ Text output is a `module | status | detail` table; JSON output is an array of `{
 
 ## sync — cross-device file sync via WebDAV ✅ (v0.13.0)
 
-Bidirectional file-level sync of the five user data files (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db` / `memory.db` / `config.toml`) against a WebDAV directory (default `https://dav.jianguoyun.com/dav/everyday`). Derived caches (mail_cache / rss-items / timeline) are never synced. DBs are uploaded as `VACUUM INTO` snapshots (WAL-safe); changes are detected by content hash, conflicts by Last-Write-Wins mtime arbitration — the loser is preserved as `<name>.conflict-<UTC ts>.<ext>` **locally and on the remote**. First sync auto-detects direction: empty remote → push all; fresh device (empty config template) → pull all (remote listing drives the pull set). Sync state lives in `sync-state.json` (not synced; delete it or `--force` to rebuild from a full re-upload).
+Bidirectional file-level sync of the four user data files (`bookmark-<acct>.db` / `note-<acct>.db` / `todo-<acct>.db` / `config.toml`) against a WebDAV directory (default `https://dav.jianguoyun.com/dav/everyday`). Derived caches (mail_cache / rss-items / timeline) are never synced. DBs are uploaded as `VACUUM INTO` snapshots (WAL-safe); changes are detected by content hash, conflicts by Last-Write-Wins mtime arbitration — the loser is preserved as `<name>.conflict-<UTC ts>.<ext>` **locally and on the remote**. First sync auto-detects direction: empty remote → push all; fresh device (empty config template) → pull all (remote listing drives the pull set). Sync state lives in `sync-state.json` (not synced; delete it or `--force` to rebuild from a full re-upload).
 
 | Command | Description | Example |
 |---------|-------------|---------|
@@ -93,7 +93,7 @@ common shorthand and takes the same flags.
 everyday auth login --module webdav --account personal   # application password → keyring everyday/webdav/personal
 ```
 
-**Auto-sync (opt-in, default off)**: `auto_sync = true` on an account → successful write commands (`bookmark add`, `note create/append/update`, `todo add/start/complete/delete`, `memory add/delete`, `cal add/delete`, `config set`) do a best-effort push of changed files before returning. Failures print a warning (text stderr / JSON `_warning` line) and never change the exit code; query paths never sync.
+**Auto-sync (opt-in, default off)**: `auto_sync = true` on an account → successful write commands (`bookmark add`, `note create/append/update`, `todo add/start/complete/delete`, `cal add/delete`, `config set`) do a best-effort push of changed files before returning. Failures print a warning (text stderr / JSON `_warning` line) and never change the exit code; query paths never sync.
 
 ---
 
@@ -543,102 +543,23 @@ Append-only event log aggregating `mail` / `cal` / `rss` + local `note` / `todo`
 
 ---
 
-## memory — structured agent notebook ✅ (v0.10.0) ⚠️ frozen (K005)
+## memory — removed in v0.21.0
 
-A persistent, append-only notebook for the agent itself. Triples `(subject, predicate, object)` with optional `--confidence` (default `1.0`) and `--source`. Re-adding the same triple creates a new version row; `delete` soft-deletes the current-state row; `history` returns every version including deleted ones. Storage is a single global SQLite file at `~/.config/everyday/memory.db` — no `account` column, no `auth` module touch (K004).
+The `memory` module was **removed** in v0.21.0 ([K006](../../../docs/adr/K006-remove-memory-module.md)),
+after being frozen in v0.19.0 ([K005](../../../docs/adr/K005-memory-module-deprecation.md)).
+`everyday memory <action>` no longer exists; the eight actions (`add` / `get` /
+`relation` / `list` / `delete` / `graph` / `history` / `export`) and the
+`memory_*` MCP tools are gone.
 
-> **Frozen.** The module takes no new features and is scheduled for removal in a later major version (K005). Existing actions keep working unchanged. Before it goes, use `memory export` to take your data out.
+**If you still have a `memory.db` on disk**, export it *before* upgrading — the
+`export` action is gone now, so recovery means opening the file with `sqlite3`
+by hand. The surviving dump format is documented in
+[K005](../../../docs/adr/K005-memory-module-deprecation.md) §Scope:
+`{export_version, exported_at, count, facts[]}`.
 
-| Command | Description | Example |
-|---------|-------------|---------|
-| `memory add <S> <P> <O>` | Append a triple; creates a new version if `(S, P, O)` already exists | `everyday memory add user prefers rust --confidence 0.9 --source explicit --json` |
-| `memory get <SUBJECT>` | List current-state triples for a subject | `everyday memory get user --json` |
-| `memory relation <SUBJECT> <PREDICATE>` | List current-state triples matching `(subject, predicate)` | `everyday memory relation user prefers --json` |
-| `memory list` | List all current-state triples (default cap 100) | `everyday memory list --limit 50 --json` |
-| `memory delete <S> <P> <O>` | Soft-delete the current-state row of a triple | `everyday memory delete user prefers rust --json` |
-| `memory graph <SUBJECT>` | Forward BFS from a subject (depth default 2, max 5) | `everyday memory graph user --depth 2` |
-| `memory history <S> <P> <O>` | Show all versions of a triple (incl. deleted) | `everyday memory history user prefers rust --json` |
-| `memory export` | Dump the **whole table** (incl. superseded versions + soft-deleted rows) as one JSON document | `everyday memory export > mem-backup.json` |
-
-### memory options
-
-| Flag | Applies to | Description |
-|------|-----------|-------------|
-| `--confidence N` | `add` | Confidence in `[0.0, 1.0]` (default `1.0`); out-of-range or non-numeric → `InvalidArgument` |
-| `--source LABEL` | `add` | Free-text provenance label (e.g. `explicit`, `inferred`) |
-| `--limit N` | `list` | Cap row count (default 100) |
-| `--depth N` | `graph` | Recursion depth in `1..=5` (default 2); out of range → `InvalidArgument` |
-| `--include-deleted` | `graph` | Include soft-deleted edges in the traversal (default hidden) |
-
-### memory JSON output
-
-`add` returns the inserted fact; `get` / `relation` / `list` return `{"facts": [...], "count": N}`; `delete` returns `{id, subject, predicate, object, deleted_at}`; `history` returns `{"history": [...], "count": N}` (each row carries `deleted_at`); `graph` returns a nested object (text mode: indented markdown tree); `export` returns the versioned envelope below.
-
-```json
-{
-  "facts": [
-    {
-      "id": "m18c2...",
-      "subject": "user",
-      "predicate": "prefers",
-      "object": "rust",
-      "confidence": 0.9,
-      "source": "explicit",
-      "created_at": "2026-07-14T15:03:38+00:00"
-    }
-  ],
-  "count": 1
-}
-```
-
-`export` output — note `export_version` and that every fact carries `deleted_at` (`null` when live):
-
-```json
-{
-  "export_version": 1,
-  "exported_at": "2026-09-16T02:39:06+00:00",
-  "count": 2,  "facts": [
-    {
-      "id": "m18c231655d30f254-1c",
-      "subject": "user",
-      "predicate": "prefers",
-      "object": "java",
-      "confidence": 0.5,
-      "source": "conversation",
-      "created_at": "2026-07-14T15:25:13+00:00",
-      "deleted_at": "2026-07-14T15:25:13+00:00"
-    },
-    {
-      "id": "m18c231655d30f254-2d",
-      "subject": "user",
-      "predicate": "prefers",
-      "object": "rust",
-      "confidence": 0.9,
-      "source": "explicit",
-      "created_at": "2026-07-14T16:02:00+00:00",
-      "deleted_at": null
-    }
-  ]
-}
-```
-
-### memory behavior & semantics
-
-- **Append-only**: `add` always inserts a new row. Re-adding the same `(S, P, O)` does **not** update the existing row; it appends a new version. `history` returns every version.
-- **Soft delete**: `delete` sets `deleted_at = now()` on the **current-state** row (the row with `MAX(created_at) WHERE deleted_at IS NULL`). Subsequent `delete` calls on the same triple return `InvalidArgument("triple not found or already deleted")`.
-- **Resurrection**: `add` after delete creates a new row (append-only). To recover a specific historical row by `id`, wait for v2 `undelete-by-id` (K001, v2 deferred).
-- **No semantic validation**: the program does not enforce `prefers`/`knows`/etc.; triples are free-form. Conventions live in [MEMORY.md](MEMORY.md).
-- **Graph**: forward-only BFS over current state; cycle detection via visited set keyed by `(subject, predicate, object)`. `--include-deleted` flips the source view to the underlying table for the traversal.
-- **Searchable**: memory facts (current state) participate in `everyday search`. `Hit.id` is `"memory:<row_id>"` so agents can drill into `memory history` / `memory get` via the id.
-- **`export` is always JSON**, regardless of the global `--json` flag — its contract *is* "produce a JSON document", so `everyday memory export > mem-backup.json` works without the flag. It is the one action in this module that ignores `--json`.
-- **`export` is lossless**: it reads the base table, not the current-state view, so superseded versions and soft-deleted rows are included. It is the only way to retrieve data the view hides.
-- **`export` is ordered by `id`, which is NOT chronological.** The order is stable and reproducible (repeated exports return identical `facts`; only `exported_at` differs), but date-sequence ids do not sort lexicographically — the hex PID segment is unpadded and legacy ids form a separate block. To read facts in time order, sort on `created_at` yourself or use `history`.
-- **`export` on an empty database** returns `count: 0` with an empty `facts` array and exit code 0 — an empty notebook is a valid complete state, not an error.
-- **No `import`.** Recovery from an export is manual; there is no re-import action (K005).
-
-### Subject naming convention
-
-The recommended vocabulary (and rationale) lives in [MEMORY.md](MEMORY.md); it is a convention, not enforced in code.
+For a durable fact notebook, use `note` (prose) or `timeline` (timestamped
+events); the boundary between them is described in
+[CONTEXT.md](../../../CONTEXT.md).
 
 ---
 

@@ -128,7 +128,7 @@ pub(crate) fn build_root_command(registry: &ModuleRegistry) -> Command {
         .about("The Rust-powered hands for your AI Agent")
         .long_about(
             "Unified CLI: everyday <module> <action> [options].\n\
-                 Modules: mail, cal, rss, note, todo, bookmark, timeline, memory, search, auth, sync, config, task, daemon, mcp.",
+                 Modules: mail, cal, rss, note, todo, bookmark, timeline, search, auth, sync, config, task, daemon, mcp.",
         )
         .arg(
             Arg::new("json")
