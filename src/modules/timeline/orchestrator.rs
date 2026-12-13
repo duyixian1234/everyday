@@ -21,13 +21,10 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::modules::timeline::providers::{build_providers, filter_providers};
 use crate::modules::timeline::store;
-use crate::modules::timeline::{ProviderStatus, ProviderSyncResult, TimelineProvider};
+use crate::modules::timeline::{
+    ProviderStatus, ProviderSyncResult, SourcePolicy, TimelineProvider,
+};
 use crate::output::Output;
-
-/// Default lookback days for the first sync.
-const DEFAULT_LOOKBACK_DAYS: i64 = 30;
-/// Cal window look-ahead days.
-const CAL_LOOKAHEAD_DAYS: i64 = 7;
 
 /// Run a full sync.
 ///
@@ -108,6 +105,9 @@ async fn sync_one(
     let source = provider.source().to_string();
     let account = provider.account().map(|s| s.to_string());
 
+    // One policy per source: window shape and write mode together.
+    let policy = SourcePolicy::for_source(&source);
+
     // Read the watermark.
     let watermark = store::get_watermark(pool, &source, account.as_deref())
         .await
@@ -117,24 +117,22 @@ async fn sync_one(
     // Build the window.
     let from = since_override
         .or(watermark.as_ref().and_then(|w| w.last_sync))
-        .unwrap_or_else(|| now - Duration::days(DEFAULT_LOOKBACK_DAYS));
+        .unwrap_or_else(|| now - Duration::days(policy.lookback_days));
 
-    // Cal looks ahead 7 days.
-    let to = if source == "cal" {
-        now + Duration::days(CAL_LOOKAHEAD_DAYS)
-    } else {
-        now
-    };
+    // Sources that project future events (cal) look ahead; the rest end at now.
+    let to = now + Duration::days(policy.lookahead_days);
 
     let window = crate::modules::timeline::TimeWindow::new(from, to);
 
     // Run provider sync.
     match provider.sync(&window).await {
-        Ok((events, mode)) => {
+        Ok(events) => {
             // Write to the events table: on failure mark ProviderStatus::Failed instead of
             // silently swallowing it as Ok with 0 events (the old `.unwrap_or(0)` let DB
             // errors masquerade as "success, no new events") [L009](../../../docs/adr/L009-best-effort-sync.md).
-            let count = match store::insert_events(pool, &events, mode, from, to).await {
+            let count = match store::insert_events(pool, &events, policy.mode, &source, from, to)
+                .await
+            {
                 Ok(n) => n,
                 Err(e) => {
                     tracing::warn!(
@@ -156,8 +154,7 @@ async fn sync_one(
             // Advance the watermark: failure is only warned, not fatal (next sync re-runs the
             // window, and INSERT OR IGNORE naturally de-duplicates - no double insertion)
             // [L009](../../../docs/adr/L009-best-effort-sync.md).
-            if let Err(e) = store::set_watermark(pool, &source, account.as_deref(), now, true).await
-            {
+            if let Err(e) = store::set_watermark(pool, &source, account.as_deref(), now).await {
                 tracing::warn!(
                     target: "everyday",
                     _warning = "timeline_set_watermark_failed",
@@ -270,7 +267,7 @@ impl SyncOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::timeline::{SyncMode, TimelineEvent, TimelineProvider};
+    use crate::modules::timeline::{TimelineEvent, TimelineProvider};
     use async_trait::async_trait;
 
     /// Mock provider used to test the grouping logic of `group_by_source`.
@@ -290,8 +287,8 @@ mod tests {
         async fn sync(
             &self,
             _w: &crate::modules::timeline::TimeWindow,
-        ) -> Result<(Vec<TimelineEvent>, SyncMode)> {
-            Ok((vec![], SyncMode::Append))
+        ) -> Result<Vec<TimelineEvent>> {
+            Ok(vec![])
         }
     }
 

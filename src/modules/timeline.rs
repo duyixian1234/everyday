@@ -87,7 +87,7 @@ impl TimelineEvent {
 }
 
 /// Sync time window.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct TimeWindow {
     /// Window start (UTC, inclusive).
     pub from: chrono::DateTime<Utc>,
@@ -113,7 +113,7 @@ pub enum SyncMode {
 /// Per-source data-pull trait (stateless).
 ///
 /// The provider only handles "given a window, return the snapshot of events in that
-/// window and the sync mode". The watermark (`last_sync`) is managed by the orchestrator
+/// window". The watermark (`last_sync`) is managed by the orchestrator
 /// in the `sync_state` table.
 #[async_trait]
 pub trait TimelineProvider: Send + Sync {
@@ -124,9 +124,51 @@ pub trait TimelineProvider: Send + Sync {
     fn account(&self) -> Option<&str>;
 
     /// Pull events within the given time window.
+    async fn sync(&self, window: &TimeWindow) -> Result<Vec<TimelineEvent>>;
+}
+
+/// How one source is synced: its window shape and its write mode.
+///
+/// These three facts always travelled together but had no single owner: the
+/// write mode was returned from each provider's `sync`, the look-ahead was a
+/// literal `if source == "cal"` in the orchestrator, and the window-refresh
+/// cleanup keyed on a hard-coded `"cal"` in the store. Adding a source meant
+/// finding all three. One table answers all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourcePolicy {
+    /// How events are written for this source.
+    pub mode: SyncMode,
+    /// How far back the *first* sync reaches when there is no watermark.
+    pub lookback_days: i64,
+    /// How far ahead the window reaches. Non-zero only for sources that project
+    /// future events (`cal`), because a past-only query must not see them.
+    pub lookahead_days: i64,
+}
+
+impl SourcePolicy {
+    /// First-sync lookback used by every source that does not override it.
+    const DEFAULT_LOOKBACK_DAYS: i64 = 30;
+
+    /// The policy for `source`.
     ///
-    /// Returns `(event list, sync mode)`.
-    async fn sync(&self, window: &TimeWindow) -> Result<(Vec<TimelineEvent>, SyncMode)>;
+    /// `cal` is the only window-refresh source and the only one that looks
+    /// ahead ([L002](../../docs/adr/L002-calendar-window-refresh.md)); its
+    /// events are a mutable future projection, not an append log. Every other
+    /// source appends and looks only at the past.
+    pub fn for_source(source: &str) -> Self {
+        match source {
+            "cal" => Self {
+                mode: SyncMode::WindowRefresh,
+                lookback_days: Self::DEFAULT_LOOKBACK_DAYS,
+                lookahead_days: 7,
+            },
+            _ => Self {
+                mode: SyncMode::Append,
+                lookback_days: Self::DEFAULT_LOOKBACK_DAYS,
+                lookahead_days: 0,
+            },
+        }
+    }
 }
 
 /// Sync result of a single provider (collected by the orchestrator).

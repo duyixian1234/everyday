@@ -35,7 +35,6 @@ const CREATE_SYNC_STATE_SQL: &str = "CREATE TABLE IF NOT EXISTS sync_state (\
     source TEXT NOT NULL, \
     account TEXT NOT NULL DEFAULT '', \
     last_sync TEXT NOT NULL, \
-    first_sync_done INTEGER NOT NULL DEFAULT 0, \
     PRIMARY KEY (source, account))";
 
 const UX_EVENTS_NATURAL_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS ux_events_natural \
@@ -73,13 +72,14 @@ pub async fn insert_events(
     pool: &SqlitePool,
     events: &[TimelineEvent],
     mode: SyncMode,
+    source: &str,
     window_from: DateTime<Utc>,
     window_to: DateTime<Utc>,
 ) -> Result<usize> {
     if events.is_empty() {
         // WindowRefresh mode must still clean up old rows in the window even with no new events.
         if mode == SyncMode::WindowRefresh {
-            delete_window_events(pool, "cal", window_from, window_to).await?;
+            delete_window_events(pool, source, window_from, window_to).await?;
         }
         return Ok(0);
     }
@@ -87,7 +87,6 @@ pub async fn insert_events(
     let now = Utc::now().to_rfc3339();
 
     if mode == SyncMode::WindowRefresh {
-        let source = &events[0].source;
         delete_window_events(pool, source, window_from, window_to).await?;
     }
 
@@ -294,59 +293,43 @@ pub async fn get_watermark(
     source: &str,
     account: Option<&str>,
 ) -> Result<Option<Watermark>> {
-    let row = sqlx::query(
-        "SELECT last_sync, first_sync_done FROM sync_state \
-         WHERE source = ?1 AND account = ?2",
-    )
-    .bind(source)
-    .bind(account.unwrap_or(""))
-    .fetch_optional(pool)
-    .await?;
+    let row = sqlx::query("SELECT last_sync FROM sync_state WHERE source = ?1 AND account = ?2")
+        .bind(source)
+        .bind(account.unwrap_or(""))
+        .fetch_optional(pool)
+        .await?;
 
-    match row {
-        Some(r) => {
-            let last_sync_str: String = r.get("last_sync");
-            let first_done: i64 = r.get("first_sync_done");
-            let last_sync = parse_rfc3339(&last_sync_str);
-            Ok(Some(Watermark {
-                last_sync,
-                first_sync_done: first_done != 0,
-            }))
+    Ok(row.map(|r| {
+        let last_sync_str: String = r.get("last_sync");
+        Watermark {
+            last_sync: parse_rfc3339(&last_sync_str),
         }
-        None => Ok(None),
-    }
+    }))
 }
 
 /// Watermark info.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub struct Watermark {
-    /// Last sync time (may be None if parsing failed).
+    /// Last sync time (may be None if the stored value failed to parse).
     pub last_sync: Option<DateTime<Utc>>,
-    /// Whether the first sync has completed.
-    pub first_sync_done: bool,
 }
 
-/// Update the watermark.
+/// Update (or create) the watermark for a (source, account).
 pub async fn set_watermark(
     pool: &SqlitePool,
     source: &str,
     account: Option<&str>,
     last_sync: DateTime<Utc>,
-    first_sync_done: bool,
 ) -> Result<()> {
     let last_sync_str = last_sync.to_rfc3339();
-    let first_flag = if first_sync_done { 1 } else { 0 };
     sqlx::query(
-        "INSERT INTO sync_state (source, account, last_sync, first_sync_done) \
-         VALUES (?1, ?2, ?3, ?4) \
-         ON CONFLICT(source, account) DO UPDATE SET \
-         last_sync = excluded.last_sync, first_sync_done = excluded.first_sync_done",
+        "INSERT INTO sync_state (source, account, last_sync) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(source, account) DO UPDATE SET last_sync = excluded.last_sync",
     )
     .bind(source)
     .bind(account.unwrap_or(""))
     .bind(&last_sync_str)
-    .bind(first_flag)
     .execute(pool)
     .await?;
     Ok(())
@@ -398,7 +381,7 @@ mod tests {
                 json!({"feed": "hackernews"}),
             ),
         ];
-        let n = insert_events(&pool, &events, SyncMode::Append, now, now)
+        let n = insert_events(&pool, &events, SyncMode::Append, "todo", now, now)
             .await
             .unwrap();
         assert_eq!(n, 2);
@@ -429,11 +412,18 @@ mod tests {
             "t1",
             json!({}),
         );
-        insert_events(&pool, std::slice::from_ref(&ev), SyncMode::Append, now, now)
-            .await
-            .unwrap();
+        insert_events(
+            &pool,
+            std::slice::from_ref(&ev),
+            SyncMode::Append,
+            "todo",
+            now,
+            now,
+        )
+        .await
+        .unwrap();
         // Re-insert -> INSERT OR IGNORE, row count unchanged.
-        let n = insert_events(&pool, &[ev], SyncMode::Append, now, now)
+        let n = insert_events(&pool, &[ev], SyncMode::Append, "todo", now, now)
             .await
             .unwrap();
         assert_eq!(n, 1); // returns the number of rows attempted (SQL INSERT OR IGNORE does not error)
@@ -466,7 +456,7 @@ mod tests {
             "evt-old",
             json!({}),
         )];
-        insert_events(&pool, &old, SyncMode::WindowRefresh, t1, t1)
+        insert_events(&pool, &old, SyncMode::WindowRefresh, "cal", t1, t1)
             .await
             .unwrap();
 
@@ -481,7 +471,7 @@ mod tests {
             json!({}),
         )];
         // Window covers t1..t2; the old t1 row is deleted.
-        insert_events(&pool, &new, SyncMode::WindowRefresh, t1, t2)
+        insert_events(&pool, &new, SyncMode::WindowRefresh, "cal", t1, t2)
             .await
             .unwrap();
 
@@ -508,14 +498,13 @@ mod tests {
         let wm = get_watermark(&pool, "mail", Some("work")).await.unwrap();
         assert!(wm.is_none());
 
-        set_watermark(&pool, "mail", Some("work"), now, true)
+        set_watermark(&pool, "mail", Some("work"), now)
             .await
             .unwrap();
         let wm = get_watermark(&pool, "mail", Some("work"))
             .await
             .unwrap()
             .unwrap();
-        assert!(wm.first_sync_done);
         assert!(wm.last_sync.is_some());
     }
 
@@ -523,8 +512,8 @@ mod tests {
     async fn watermark_rss_null_account() {
         let pool = tmp_pool().await;
         let now = Utc::now();
-        set_watermark(&pool, "rss", None, now, true).await.unwrap();
+        set_watermark(&pool, "rss", None, now).await.unwrap();
         let wm = get_watermark(&pool, "rss", None).await.unwrap().unwrap();
-        assert!(wm.first_sync_done);
+        assert!(wm.last_sync.is_some());
     }
 }
