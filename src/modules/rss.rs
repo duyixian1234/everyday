@@ -76,8 +76,136 @@ struct FetchedFeed {
     error: Option<String>,
 }
 
-/// Lightweight projection of a feed entry suitable for the local item cache
-/// (Phase 11). Avoids leaking `feed_rs::model::Entry` outside this module.
+/// The single projection of a `feed_rs` entry.
+///
+/// One article is projected three ways: into the item cache
+/// ([`EntryView::to_cache`]), into a display row ([`EntryView::to_row`]), and
+/// into a timeline event ([`EntryView::to_timeline`]). Each of those used to
+/// unpack the entry itself — three ~15-line copies of the same field extraction,
+/// which is how their summary truncation and id derivation drifted apart.
+///
+/// Deliberately keeps the truncation and id rules *as they are*; unifying those
+/// is a separate, behaviour-changing decision.
+#[derive(Debug, Clone)]
+pub struct EntryView {
+    pub title: String,
+    pub summary: String,
+    pub link: String,
+    pub author: String,
+    pub published: Option<DateTime<Utc>>,
+    /// Feed-supplied identity, may be empty.
+    pub entry_id: String,
+}
+
+impl EntryView {
+    /// Extract the raw fields of one feed entry.
+    ///
+    /// `summary` is truncated to the wider cache ceiling (500 chars); the
+    /// narrower 200-char display/timeline forms are applied by the projections,
+    /// which is where those contracts are stated.
+    pub fn from_entry(e: &feed_rs::model::Entry) -> Self {
+        Self {
+            title: e
+                .title
+                .as_ref()
+                .map(|t| t.content.clone())
+                .unwrap_or_default(),
+            summary: e
+                .summary
+                .as_ref()
+                .map(|s| crate::util::strings::truncate_chars(s.content.as_str(), 500).to_string())
+                .unwrap_or_default(),
+            link: pick_link(&e.links),
+            author: e
+                .authors
+                .first()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            published: e.published,
+            entry_id: e.id.clone(),
+        }
+    }
+
+    /// Cache projection: the natural key is `{feed}::{link}` when the feed
+    /// supplies no id, so re-fetching keeps one row.
+    pub fn to_cache(&self, feed_name: &str) -> EntryForCache {
+        EntryForCache {
+            guid: self.cache_guid(feed_name),
+            title: self.title.clone(),
+            summary: self.summary.clone(),
+            link: self.link.clone(),
+            author: self.author.clone(),
+            published: self.published,
+        }
+    }
+
+    /// Display-row projection (digest / fetch output).
+    pub fn to_row(&self, feed_name: &str) -> RssEntryRow {
+        RssEntryRow {
+            feed: feed_name.to_string(),
+            title: self.title.clone(),
+            summary: summary_for_row(&self.summary),
+            published: self
+                .published
+                .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+                .unwrap_or_else(|| "—".into()),
+            author: self.author.clone(),
+            link: self.link.clone(),
+            sort_key: self.published,
+        }
+    }
+
+    /// Timeline projection.
+    ///
+    /// `summary` here keeps the historical 200-char-plus-ellipsis form, which
+    /// differs from [`summary_for_row`]'s ellipsis-free form.
+    ///
+    /// The id fallback is `link`, **not** [`Self::cache_guid`]'s
+    /// `{feed}::{link}` — a known divergence between the two stores for entries
+    /// with no feed-supplied id, left intact here on purpose.
+    pub fn to_timeline(&self, feed_name: &str, feed_url: &str) -> RssTimelineEntry {
+        let summary = if self.summary.chars().count() > 200 {
+            format!(
+                "{}...",
+                crate::util::strings::truncate_chars(&self.summary, 200)
+            )
+        } else {
+            self.summary.clone()
+        };
+        RssTimelineEntry {
+            feed_name: feed_name.to_string(),
+            feed_url: feed_url.to_string(),
+            title: self.title.clone(),
+            summary,
+            link: self.link.clone(),
+            author: self.author.clone(),
+            published: self.published,
+            guid: if !self.entry_id.is_empty() {
+                self.entry_id.clone()
+            } else if !self.link.is_empty() {
+                self.link.clone()
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    /// The cache's natural key: the feed-supplied id, else `{feed}::{link}`.
+    fn cache_guid(&self, feed_name: &str) -> String {
+        if !self.entry_id.is_empty() {
+            self.entry_id.clone()
+        } else {
+            // Feed_name-scoped so the natural key stays stable across re-fetches
+            // and two feeds carrying the same link stay distinct rows.
+            format!("{feed_name}::{}", self.link)
+        }
+    }
+}
+
+/// Cache-row shape for one feed entry (`rss-items.db`).
+///
+/// Produced by [`EntryView::to_cache`]; kept as its own type because the cache
+/// layer consumes only this, without the feed identity.
 #[derive(Debug, Clone)]
 pub struct EntryForCache {
     pub guid: String,
@@ -86,43 +214,6 @@ pub struct EntryForCache {
     pub link: String,
     pub author: String,
     pub published: Option<chrono::DateTime<Utc>>,
-}
-
-impl EntryForCache {
-    /// Project a `feed_rs::model::Entry` into the cache-friendly shape.
-    pub fn from_entry(feed_name: &str, e: &feed_rs::model::Entry) -> Self {
-        let title = e
-            .title
-            .as_ref()
-            .map(|t| t.content.clone())
-            .unwrap_or_default();
-        let summary = e
-            .summary
-            .as_ref()
-            .map(|s| crate::util::strings::truncate_chars(s.content.as_str(), 500).to_string())
-            .unwrap_or_default();
-        let link = pick_link(&e.links);
-        let author = e
-            .authors
-            .first()
-            .map(|p| p.name.clone())
-            .unwrap_or_default();
-        let guid = if !e.id.is_empty() {
-            e.id.clone()
-        } else {
-            // Fall back to a feed_name-scoped hash of the link so the
-            // natural key remains stable across re-fetches.
-            format!("{feed_name}::{link}")
-        };
-        Self {
-            guid,
-            title,
-            summary,
-            link,
-            author,
-            published: e.published,
-        }
-    }
 }
 
 pub struct RssModule {
@@ -311,7 +402,7 @@ impl RealRssBackend {
                         let entries: Vec<EntryForCache> = f
                             .entries
                             .iter()
-                            .map(|e| EntryForCache::from_entry(&r.name, e))
+                            .map(|e| EntryView::from_entry(e).to_cache(&r.name))
                             .collect();
                         // Find the matching RssFeed for url metadata.
                         if let Some(feed) = self.config.feeds.iter().find(|x| x.name == r.name) {
@@ -319,7 +410,7 @@ impl RealRssBackend {
                         }
                     }
                     for e in &f.entries {
-                        rows.push(build_entry_row(&r.name, e));
+                        rows.push(EntryView::from_entry(e).to_row(&r.name));
                     }
                 }
                 None => errors.push(format!("{}: {}", r.name, r.error.unwrap_or_default())),
@@ -567,7 +658,7 @@ impl RssBackend for RealRssBackend {
             let entries: Vec<EntryForCache> = f
                 .entries
                 .iter()
-                .map(|e| EntryForCache::from_entry(&feed.name, e))
+                .map(|e| EntryView::from_entry(e).to_cache(&feed.name))
                 .collect();
             let _ = rss_items::upsert_items(&pool, feed, &entries).await;
         }
@@ -575,7 +666,7 @@ impl RssBackend for RealRssBackend {
         let mut rows: Vec<RssEntryRow> = f
             .entries
             .iter()
-            .map(|e| build_entry_row(&feed.name, e))
+            .map(|e| EntryView::from_entry(e).to_row(&feed.name))
             .collect();
         rows.sort_by(|a, b| cmp_opt_dt_desc(&a.sort_key, &b.sort_key));
         rows.truncate(limit);
@@ -601,8 +692,11 @@ impl RssBackend for RealRssBackend {
 
         // Stateless: no subscription-list lookup, no cache write — debugging an
         // arbitrary source must not pollute rss-items.db or cross-module search.
-        let mut rows: Vec<RssEntryRow> =
-            f.entries.iter().map(|e| build_entry_row(url, e)).collect();
+        let mut rows: Vec<RssEntryRow> = f
+            .entries
+            .iter()
+            .map(|e| EntryView::from_entry(e).to_row(url))
+            .collect();
         rows.sort_by(|a, b| cmp_opt_dt_desc(&a.sort_key, &b.sort_key));
         rows.truncate(limit);
         Ok(rows)
@@ -787,39 +881,6 @@ pub fn summary_for_row(content: &str) -> String {
     crate::util::strings::truncate_chars(content, 200).to_string()
 }
 
-/// Build a display row from a feed-rs Entry.
-fn build_entry_row(feed_name: &str, entry: &feed_rs::model::Entry) -> RssEntryRow {
-    let title = entry
-        .title
-        .as_ref()
-        .map(|t| t.content.clone())
-        .unwrap_or_default();
-    let summary = entry
-        .summary
-        .as_ref()
-        .map(|s| summary_for_row(s.content.as_str()))
-        .unwrap_or_default();
-    let published = entry.published;
-    let author = entry
-        .authors
-        .first()
-        .map(|p| p.name.clone())
-        .unwrap_or_default();
-    let link = pick_link(&entry.links);
-    let published_str = published
-        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| "—".into());
-    RssEntryRow {
-        feed: feed_name.to_string(),
-        title,
-        summary,
-        published: published_str,
-        author,
-        link,
-        sort_key: published,
-    }
-}
-
 /// Pick the display link: prefer `rel="alternate"`, else the first one; empty string if none.
 fn pick_link(links: &[feed_rs::model::Link]) -> String {
     links
@@ -883,36 +944,6 @@ pub async fn fetch_for_timeline(
                 {
                     continue;
                 }
-                let title = e
-                    .title
-                    .as_ref()
-                    .map(|t| t.content.clone())
-                    .unwrap_or_default();
-                let summary = e
-                    .summary
-                    .as_ref()
-                    .map(|s| {
-                        let content = s.content.as_str();
-                        if content.chars().count() > 200 {
-                            format!("{}...", crate::util::strings::truncate_chars(content, 200))
-                        } else {
-                            content.to_string()
-                        }
-                    })
-                    .unwrap_or_default();
-                let author = e
-                    .authors
-                    .first()
-                    .map(|p| p.name.clone())
-                    .unwrap_or_default();
-                let link = pick_link(&e.links);
-                let guid = if !e.id.is_empty() {
-                    e.id.clone()
-                } else if !link.is_empty() {
-                    link.clone()
-                } else {
-                    String::new()
-                };
                 let feed_url = config
                     .rss
                     .feeds
@@ -920,16 +951,7 @@ pub async fn fetch_for_timeline(
                     .find(|f| f.name == r.name)
                     .map(|f| f.url.clone())
                     .unwrap_or_default();
-                entries.push(RssTimelineEntry {
-                    feed_name: r.name.clone(),
-                    feed_url,
-                    title,
-                    summary,
-                    link,
-                    author,
-                    published,
-                    guid,
-                });
+                entries.push(EntryView::from_entry(e).to_timeline(&r.name, &feed_url));
             }
         }
     }
@@ -1631,12 +1653,12 @@ mod tests {
     }
 
     #[test]
-    fn build_entry_row_from_parsed_rss() {
+    fn entry_view_row_from_parsed_rss() {
         let feed = feed_rs::parser::parse(SAMPLE_RSS.as_bytes()).expect("parse sample rss");
         assert_eq!(feed.entries.len(), 2);
 
         // First entry: has title/summary/link/author/time.
-        let row = build_entry_row("test", &feed.entries[0]);
+        let row = EntryView::from_entry(&feed.entries[0]).to_row("test");
         assert_eq!(row.title, "Hello World");
         assert_eq!(row.summary, "a short summary");
         assert_eq!(row.link, "http://example.com/1"); // Atom link defaults to rel=alternate
@@ -1645,13 +1667,144 @@ mod tests {
         assert!(row.sort_key.is_some());
 
         // Second entry: no summary/author/no time -> empty summary, fallbacks, placeholder.
-        let row = build_entry_row("test", &feed.entries[1]);
+        let row = EntryView::from_entry(&feed.entries[1]).to_row("test");
         assert_eq!(row.title, "Second");
         assert_eq!(row.summary, "");
         assert_eq!(row.link, "http://example.com/2"); // when no alternate, take the first link
         assert_eq!(row.author, "");
         assert!(row.sort_key.is_none());
         assert_eq!(row.published, "—");
+    }
+
+    /// The three projections of one entry, pinned exactly as they behave today.
+    ///
+    /// This is the *behaviour-preserving* half of the EntryView consolidation.
+    /// Note what it does **not** assert: `feed_rs` synthesises an id for every
+    /// entry, so the `{feed}::{link}` / bare-`link` fallbacks in `cache_guid`
+    /// and `to_timeline` are unreachable in practice. Their divergence is real
+    /// code but not reachable behaviour — see the measurement in
+    /// `feed_rs_synthesises_an_id_so_the_link_fallback_is_dead`.
+    #[test]
+    fn entry_view_projections_pin_current_behaviour() {
+        let feed = feed_rs::parser::parse(SAMPLE_RSS.as_bytes()).expect("parse sample rss");
+        let view = EntryView::from_entry(&feed.entries[0]);
+
+        // feed-rs supplies the id (a link hash for this sample), so both stores
+        // key on the same value — there is no cache/timeline divergence here.
+        assert!(!view.entry_id.is_empty());
+        assert_eq!(view.to_cache("hn").guid, view.entry_id);
+        assert_eq!(view.to_timeline("hn", "u").guid, view.entry_id);
+
+        let timeline = view.to_timeline("hn", "https://example.com/feed");
+        assert_eq!(timeline.feed_name, "hn");
+        assert_eq!(timeline.feed_url, "https://example.com/feed");
+        assert_eq!(timeline.link, "http://example.com/1");
+
+        let row = view.to_row("hn");
+        assert_eq!(row.feed, "hn");
+        assert_eq!(row.link, "http://example.com/1");
+    }
+
+    /// Measurement, not an assumption: `feed_rs` never leaves `Entry::id` empty.
+    ///
+    /// It copies a feed-supplied id when there is one; otherwise it hashes the
+    /// link; and when there is **neither** an id nor a link it falls back to a
+    /// fresh random UUID on *every parse*. That last case is unreproducible
+    /// across syncs, which is the real defect this consolidation surfaced — the
+    /// `is_empty()` fallbacks in the projection cannot fire, so they protect
+    /// nothing, while the random-UUID case they were written to handle still
+    /// breaks.
+    #[test]
+    fn feed_rs_synthesises_an_id_so_the_link_fallback_is_dead() {
+        let cases = [
+            // (label, xml, expects_stable_id)
+            (
+                "atom: no <id>, has <link>",
+                r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>A</title><link href="http://e.com/1"/></entry></feed>"#,
+                true,
+            ),
+            (
+                "atom: no <id>, no <link>",
+                r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><title>T</title><entry><title>A</title></entry></feed>"#,
+                false,
+            ),
+            (
+                "rss2: no <guid>, has <link>",
+                r#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><title>A</title><link>http://e.com/1</link></item></channel></rss>"#,
+                true,
+            ),
+            (
+                "rss2: no <guid>, no <link>",
+                r#"<?xml version="1.0"?><rss version="2.0"><channel><title>T</title><item><title>A</title></item></channel></rss>"#,
+                false,
+            ),
+        ];
+        for (label, xml, expects_stable) in cases {
+            let first = feed_rs::parser::parse(xml.as_bytes()).unwrap().entries[0]
+                .id
+                .clone();
+            let second = feed_rs::parser::parse(xml.as_bytes()).unwrap().entries[0]
+                .id
+                .clone();
+            assert!(
+                !first.is_empty(),
+                "{label}: feed-rs never leaves the id empty"
+            );
+            assert_eq!(
+                first == second,
+                expects_stable,
+                "{label}: stability mismatch ({first} vs {second})"
+            );
+        }
+    }
+
+    /// A feed-supplied id wins over the link fallback in both stores.
+    #[test]
+    fn entry_view_prefers_a_feed_supplied_id() {
+        let rss = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>T</title>
+  <entry>
+    <id>urn:uuid:abc-123</id>
+    <title>With ID</title>
+    <link href="http://example.com/x"/>
+  </entry>
+</feed>"#;
+        let feed = feed_rs::parser::parse(rss.as_bytes()).expect("parse");
+        let view = EntryView::from_entry(&feed.entries[0]);
+        assert_eq!(view.to_cache("hn").guid, "urn:uuid:abc-123");
+        assert_eq!(view.to_timeline("hn", "u").guid, "urn:uuid:abc-123");
+    }
+
+    /// The timeline summary is 200 chars plus an ellipsis; the row's is 200 with
+    /// no ellipsis. Same source text, two contracts.
+    #[test]
+    fn entry_view_summary_contracts_differ_by_projection() {
+        let long = "x".repeat(250);
+        let rss = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>T</title>
+  <entry>
+    <title>Long</title>
+    <summary>{long}</summary>
+    <link href="http://example.com/long"/>
+  </entry>
+</feed>"#
+        );
+        let feed = feed_rs::parser::parse(rss.as_bytes()).expect("parse");
+        let view = EntryView::from_entry(&feed.entries[0]);
+
+        let row = view.to_row("hn");
+        assert_eq!(row.summary.chars().count(), 200, "row: 200, no ellipsis");
+
+        let timeline = view.to_timeline("hn", "u");
+        assert_eq!(
+            timeline.summary.chars().count(),
+            203,
+            "timeline: 200 + \"...\""
+        );
+        assert!(timeline.summary.ends_with("..."));
     }
 
     #[test]
