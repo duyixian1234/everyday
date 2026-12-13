@@ -41,31 +41,158 @@ pub enum AuthStrategy {
     None,
 }
 
+/// The modules that participate in credential management.
+///
+/// Five functions used to switch on `module: &str` independently —
+/// `resolve_strategy`, `username_for`, `default_account_name`, `list_accounts`
+/// and `verify_credential` — plus a sixth enumeration as a literal `vec!` in
+/// `list()`. Adding a module meant editing all of them, and forgetting one
+/// failed silently: a module present in `list_accounts` but missing from
+/// `verify_credential` reported "does not support verification" only at
+/// runtime. One classification now answers every question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    Mail,
+    Calendar,
+    Webdav,
+    Note,
+    Todo,
+    Bookmark,
+    Rss,
+}
+
+impl ModuleKind {
+    /// Every module, in the order `auth list` reports them.
+    pub const ALL: &'static [Self] = &[
+        Self::Mail,
+        Self::Calendar,
+        Self::Note,
+        Self::Todo,
+        Self::Bookmark,
+        Self::Webdav,
+    ];
+
+    /// Classify a module name, or report that auth does not know it.
+    pub fn parse(module: &str) -> Result<Self> {
+        match module {
+            "mail" => Ok(Self::Mail),
+            "cal" => Ok(Self::Calendar),
+            "webdav" => Ok(Self::Webdav),
+            "note" => Ok(Self::Note),
+            "todo" => Ok(Self::Todo),
+            "bookmark" => Ok(Self::Bookmark),
+            "rss" => Ok(Self::Rss),
+            other => Err(AgentError::InvalidArgument(format!(
+                "unknown module for auth: '{other}'"
+            ))),
+        }
+    }
+
+    /// The canonical module name (the key used everywhere else).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mail => "mail",
+            Self::Calendar => "cal",
+            Self::Webdav => "webdav",
+            Self::Note => "note",
+            Self::Todo => "todo",
+            Self::Bookmark => "bookmark",
+            Self::Rss => "rss",
+        }
+    }
+
+    /// Credential strategy: the remote modules need a password, the local ones
+    /// (and rss) need nothing.
+    pub fn strategy(self) -> AuthStrategy {
+        match self {
+            Self::Mail | Self::Calendar | Self::Webdav => AuthStrategy::Password,
+            Self::Note | Self::Todo | Self::Bookmark | Self::Rss => AuthStrategy::None,
+        }
+    }
+
+    /// The account's login name, for password-strategy modules only.
+    fn username(self, config: &Config, account: &str) -> Result<String> {
+        match self {
+            Self::Mail => Ok(config.mail_account(Some(account))?.username.clone()),
+            Self::Calendar => Ok(config.calendar_account(Some(account))?.username.clone()),
+            Self::Webdav => Ok(config.webdav_account(Some(account))?.username.clone()),
+            Self::Note | Self::Todo | Self::Bookmark | Self::Rss => {
+                Err(AgentError::InvalidArgument(format!(
+                    "module '{}' has no password/username credential",
+                    self.as_str()
+                )))
+            }
+        }
+    }
+
+    /// The `[default_account]` entry for this module, if configured.
+    fn default_account(self, config: &Config) -> Option<String> {
+        match self {
+            Self::Mail => config.default_account.mail.clone(),
+            Self::Calendar => config.default_account.calendar.clone(),
+            Self::Note => config.default_account.note.clone(),
+            Self::Todo => config.default_account.todo.clone(),
+            Self::Bookmark => config.default_account.bookmark.clone(),
+            Self::Webdav => config.default_account.webdav.clone(),
+            Self::Rss => None,
+        }
+    }
+
+    /// Every configured account name for this module.
+    fn accounts(self, config: &Config) -> Vec<String> {
+        match self {
+            Self::Mail => config
+                .mail
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Calendar => config
+                .calendar
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Note => config
+                .note
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Todo => config
+                .todo
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Bookmark => config
+                .bookmark
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Webdav => config
+                .webdav
+                .accounts
+                .iter()
+                .map(|a| a.name.clone())
+                .collect(),
+            Self::Rss => Vec::new(),
+        }
+    }
+}
+
 /// Resolve the credential strategy for a (module, account) from `Config` only.
 ///
 /// `config` is unused since v0.13.0 (no provider-based strategy remains); the
 /// parameter is kept for signature stability.
 pub fn resolve_strategy(_config: &Config, module: &str, _account: &str) -> Result<AuthStrategy> {
-    match module {
-        "mail" | "cal" | "webdav" => Ok(AuthStrategy::Password),
-        "note" | "todo" | "bookmark" => Ok(AuthStrategy::None),
-        "rss" => Ok(AuthStrategy::None),
-        other => Err(AgentError::InvalidArgument(format!(
-            "unknown module for auth: '{other}'"
-        ))),
-    }
+    Ok(ModuleKind::parse(module)?.strategy())
 }
 
 /// Resolve the keyring username for a password-strategy module.
 fn username_for(config: &Config, module: &str, account: &str) -> Result<String> {
-    match module {
-        "mail" => Ok(config.mail_account(Some(account))?.username.clone()),
-        "cal" => Ok(config.calendar_account(Some(account))?.username.clone()),
-        "webdav" => Ok(config.webdav_account(Some(account))?.username.clone()),
-        other => Err(AgentError::InvalidArgument(format!(
-            "module '{other}' has no password/username credential"
-        ))),
-    }
+    ModuleKind::parse(module)?.username(config, account)
 }
 
 // ============ env-credential fallback (R020, opt-in) ============
@@ -342,58 +469,7 @@ pub fn delete_credential(config: &Config, module: &str, account: &str) -> Result
 
 /// Default account name for a module (from `[default_account]`), if set.
 fn default_account_name(config: &Config, module: &str) -> Option<String> {
-    match module {
-        "mail" => config.default_account.mail.clone(),
-        "cal" => config.default_account.calendar.clone(),
-        "note" => config.default_account.note.clone(),
-        "todo" => config.default_account.todo.clone(),
-        "bookmark" => config.default_account.bookmark.clone(),
-        "webdav" => config.default_account.webdav.clone(),
-        _ => None,
-    }
-}
-
-/// All configured account names for a module (empty for modules without accounts).
-fn list_accounts(config: &Config, module: &str) -> Vec<String> {
-    match module {
-        "mail" => config
-            .mail
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        "cal" => config
-            .calendar
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        "note" => config
-            .note
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        "todo" => config
-            .todo
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        "bookmark" => config
-            .bookmark
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        "webdav" => config
-            .webdav
-            .accounts
-            .iter()
-            .map(|a| a.name.clone())
-            .collect(),
-        _ => Vec::new(),
-    }
+    ModuleKind::parse(module).ok()?.default_account(config)
 }
 
 /// Prompt for a secret on a TTY (falls back to this when no `--password`/`--token`).
@@ -498,23 +574,25 @@ impl ConfigAuthBackend {
     /// Internal helper — distinct from the trait's `verify` (which reports
     /// `VerifyOutcome`), so it is named `verify_credential`.
     async fn verify_credential(&self, module: &str, account: &str) -> Result<()> {
+        let kind = ModuleKind::parse(module)?;
         let secret = get_credential(&self.config, module, account)?;
-        match module {
-            "mail" => {
+        match kind {
+            ModuleKind::Mail => {
                 let acc = self.config.mail_account(Some(account))?;
                 let _ = email::imap_connect(acc, &secret).await?;
             }
-            "cal" => {
+            ModuleKind::Calendar => {
                 let acc = self.config.calendar_account(Some(account))?;
                 calendar::cal_verify(acc, &secret).await?;
             }
-            "webdav" => {
+            ModuleKind::Webdav => {
                 let acc = self.config.webdav_account(Some(account))?;
                 verify_webdav_remote(&acc.url, &acc.username, &secret).await?;
             }
-            other => {
+            // No remote service to authenticate against.
+            ModuleKind::Note | ModuleKind::Todo | ModuleKind::Bookmark | ModuleKind::Rss => {
                 return Err(AgentError::InvalidArgument(format!(
-                    "module '{other}' does not support verification"
+                    "module '{module}' does not support verification"
                 )));
             }
         }
@@ -621,15 +699,22 @@ impl AuthBackend for ConfigAuthBackend {
     }
 
     async fn list(&self, module: Option<&str>) -> Result<Vec<CredentialRow>> {
-        let modules: Vec<&str> = match module {
-            Some(m) => vec![m],
-            None => vec!["mail", "cal", "note", "todo", "bookmark", "webdav"],
+        // `ModuleKind::ALL` replaces the literal list that had to be kept in
+        // step with `list_accounts`' match arms by hand.
+        //
+        // An unknown `--module` yields no rows rather than an error, which is
+        // what this command has always done (`list_accounts` returned an empty
+        // vector for unrecognised names). `verify` is where an unknown module
+        // is rejected.
+        let kinds: Vec<ModuleKind> = match module {
+            Some(m) => ModuleKind::parse(m).ok().into_iter().collect(),
+            None => ModuleKind::ALL.to_vec(),
         };
         let mut rows = Vec::new();
-        for m in &modules {
-            for acc_name in list_accounts(&self.config, m) {
-                let strategy = resolve_strategy(&self.config, m, &acc_name)?;
-                let status = match strategy {
+        for kind in &kinds {
+            let m = kind.as_str();
+            for acc_name in kind.accounts(&self.config) {
+                let status = match kind.strategy() {
                     AuthStrategy::None => "not_required".to_string(),
                     _ => match credential_source(&self.config, m, &acc_name)? {
                         CredentialSource::Keyring => "stored".to_string(),
