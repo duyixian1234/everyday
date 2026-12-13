@@ -683,21 +683,7 @@ fn validate_task_name(name: &str) -> Result<()> {
 /// Persist a document atomically (temp file + rename). Mirrors the
 /// `daemon/state.rs` / `sync/state.rs` pattern.
 fn save_document(path: &Path, doc: &DocumentMut) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!(
-        "tmp{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp, doc.to_string())?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::util::fs_atomic::write_str(path, &doc.to_string())
 }
 
 // ── dotted-path upsert (toml_edit) ──────────────────────────────────────

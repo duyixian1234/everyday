@@ -211,24 +211,7 @@ pub fn write(state: &DaemonState) {
 /// Atomic write to a specific path: serialise → write temp → rename.
 /// Mirrors D002 / `sync::state::save`.
 pub fn write_to(path: &Path, state: &DaemonState) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    // Temp file name with nanosecond suffix to avoid concurrent collision
-    // (pattern from sync/engine.rs `replace_local`).
-    let tmp = path.with_extension(format!(
-        "tmp{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let text = serde_json::to_string_pretty(state)?;
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::util::fs_atomic::write_json(path, state)
 }
 
 // ─── PID liveness ─────────────────────────────────────────────────────

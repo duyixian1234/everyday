@@ -459,21 +459,7 @@ async fn local_bytes(file: &SyncFile, tmp_dir: &Path) -> Result<Vec<u8>> {
 
 /// Atomically replace the local file with `bytes` (temp + rename, D002).
 fn replace_local(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!(
-        "tmp{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::util::fs_atomic::write_bytes(path, bytes)
 }
 
 /// Conflict-copy name: `<stem>.conflict-<UTCts>.<ext>` — the original
@@ -496,10 +482,7 @@ fn write_conflict_local(file: &SyncFile, bytes: &[u8], ts: &str) -> Result<()> {
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(bytes);
-    crate::modules::sync::snapshot::hex_lower(&h.finalize())
+    crate::modules::sync::snapshot::sha256_bytes(bytes)
 }
 
 /// Temporary directory for snapshots, keyed by remote URL basename.

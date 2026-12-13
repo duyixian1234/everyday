@@ -66,16 +66,7 @@ pub fn load(path: &Path) -> Result<SyncState> {
 /// Atomically save the state (write temp + rename, mirroring D002's atomic
 /// replacement discipline).
 pub fn save(path: &Path, state: &SyncState) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let text = serde_json::to_string_pretty(state)?;
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::util::fs_atomic::write_json(path, state)
 }
 
 #[cfg(test)]

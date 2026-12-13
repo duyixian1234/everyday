@@ -93,6 +93,13 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex_lower(&hasher.finalize()))
 }
 
+/// SHA-256 hex digest of a byte slice.
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_lower(&hasher.finalize())
+}
+
 /// A unique-enough suffix for temp files: process id + high-resolution
 /// timestamp (nanos since epoch). Not cryptographically random — collision
 /// resistance across concurrent processes is all that matters here.

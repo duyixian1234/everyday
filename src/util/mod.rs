@@ -11,6 +11,7 @@
 pub mod args;
 pub mod datetime;
 pub mod db;
+pub mod fs_atomic;
 pub mod id;
 pub mod json_mode;
 pub mod logging;
