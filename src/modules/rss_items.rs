@@ -248,12 +248,10 @@ pub async fn search_for_search(q: &SearchQuery) -> Result<Vec<Hit>> {
 /// One provider for the whole RSS module — RSS has no account concept,
 /// so a single search covers all feeds. The cache is opened lazily by
 /// [`search_for_search`] and auto-created on first use.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub struct RssSearchProvider;
 
 impl RssSearchProvider {
     /// Construct the singleton provider.
-    #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
     pub fn new() -> Self {
         Self
     }

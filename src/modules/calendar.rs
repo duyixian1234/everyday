@@ -1295,7 +1295,6 @@ const SEARCH_PER_MODULE_CAP: usize = 50;
 /// is intentional (no server-side time-range filter), so the local
 /// GLOB is the only filter step. Network failure surfaces as `Err`
 /// which the aggregator captures into a `SearchWarning`.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub async fn search_for_search(
     config: &Config,
     account: &CalendarAccount,
@@ -1422,7 +1421,6 @@ pub fn rank_entries_for_search(
 ///
 /// One provider per account. The full-pull is a network call;
 /// transient failures are captured by the aggregator as `SearchWarning`.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub struct CalSearchProvider {
     account: CalendarAccount,
     ignored: Vec<String>,
@@ -1430,7 +1428,6 @@ pub struct CalSearchProvider {
 
 impl CalSearchProvider {
     /// Construct from a configured calendar account + its ignore list.
-    #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
     pub fn new(account: CalendarAccount, ignored: Vec<String>) -> Self {
         Self { account, ignored }
     }

@@ -30,11 +30,30 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 use crate::error::{AgentError, Result};
 
-/// The `everyday` data directory: `<config_dir>/everyday`.
+/// Environment variable that overrides [`everyday_dir`] entirely.
+///
+/// Exists so a caller — in practice the integration tests, and an operator
+/// running several isolated instances — can point every store at a private
+/// directory without touching the platform config location. Before this,
+/// `dirs::config_dir()` was the only answer, and on Windows it reads the
+/// known-folder API rather than `APPDATA`, so a subprocess could not be
+/// isolated at all: the daemon and task integration suites were excluded from
+/// Windows compilation as a result.
+///
+/// Unset (the production case) means "use the platform config directory", so
+/// this changes nothing unless asked.
+pub const CONFIG_DIR_ENV: &str = "EVERYDAY_CONFIG_DIR";
+
+/// The `everyday` data directory, honouring [`CONFIG_DIR_ENV`].
 ///
 /// Errors rather than falling back to a temp directory: a store that silently
 /// relocates itself is impossible to find and impossible to clean up.
 pub fn everyday_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os(CONFIG_DIR_ENV)
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
+    }
     let dir = dirs::config_dir()
         .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
     Ok(dir.join("everyday"))
@@ -108,6 +127,19 @@ mod tests {
     fn everyday_dir_ends_with_everyday() {
         let dir = everyday_dir().unwrap();
         assert_eq!(dir.file_name().unwrap(), "everyday");
+    }
+
+    /// The override is the whole point of `CONFIG_DIR_ENV`; it must win over the
+    /// platform location and be used verbatim (no `everyday` appended).
+    #[test]
+    fn everyday_dir_honours_the_env_override() {
+        let custom = std::env::temp_dir().join("everyday-env-override-probe");
+        // SAFETY: this test does not run concurrently with other env mutations;
+        // it is the only writer of this variable in the suite.
+        unsafe { std::env::set_var(CONFIG_DIR_ENV, &custom) };
+        let resolved = everyday_dir().unwrap();
+        unsafe { std::env::remove_var(CONFIG_DIR_ENV) };
+        assert_eq!(resolved, custom);
     }
 
     #[test]

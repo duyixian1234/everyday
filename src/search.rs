@@ -28,7 +28,6 @@ use crate::error::{AgentError, Result};
 
 /// Per-call query passed to every [`Searchable::search`] implementation.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // public API: registered providers arrive in subsequent commits.
 pub struct SearchQuery {
     /// Original query string (free text). Tokenized into `tokens`.
     pub raw: String,
@@ -42,7 +41,6 @@ pub struct SearchQuery {
 
 impl SearchQuery {
     /// Construct from a raw string.
-    #[allow(dead_code)] // public API: consumed by SearchRegistry and provider impls later.
     pub fn new(raw: impl Into<String>) -> Self {
         Self {
             raw: raw.into(),
@@ -54,7 +52,6 @@ impl SearchQuery {
     /// Tokenize `raw` by whitespace, dropping empty tokens. Tokens are
     /// returned verbatim — matching is case-insensitive GLOB but the
     /// substring itself is the user's input.
-    #[allow(dead_code)] // public API: consumed by SearchRegistry and provider impls later.
     pub fn tokens(&self) -> Vec<&str> {
         self.raw
             .split_whitespace()
@@ -75,7 +72,6 @@ impl SearchQuery {
 /// - `url` is optional: empty for purely-local entities; agents use
 ///   `module` + `id` to act via the respective module's actions.
 #[derive(Debug, Clone, Serialize)]
-#[allow(dead_code)] // public API: registered providers arrive in subsequent commits.
 pub struct Hit {
     pub module: &'static str,
     pub account: Option<String>,
@@ -101,7 +97,6 @@ pub struct Hit {
 /// or a structured `_warning` line (`--json`) by the search module —
 /// consistent with the ops-log warning style ([R001](../docs/adr/R001-thread-local-json-mode.md)).
 #[derive(Debug, Clone, Serialize)]
-#[allow(dead_code)] // public API: surfaced by the search module in a later commit.
 pub struct SearchWarning {
     pub module: String,
     pub message: String,
@@ -109,7 +104,6 @@ pub struct SearchWarning {
 
 /// Aggregated result returned by [`SearchRegistry::query`].
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // public API: consumed by the search module in a later commit.
 pub struct SearchOutcome {
     /// Merged + sorted + capped hits (see [S004](../docs/adr/S004-execution-model.md)).
     pub hits: Vec<Hit>,
@@ -148,14 +142,12 @@ pub trait Searchable: Send + Sync {
 ///
 /// `register` and `query` are the only public methods; providers can be
 /// added in any order.
-#[allow(dead_code)] // public API: registered providers arrive in subsequent commits.
 pub struct SearchRegistry {
     providers: Vec<Arc<dyn Searchable>>,
 }
 
 impl SearchRegistry {
     /// New empty registry.
-    #[allow(dead_code)] // public API: consumed by the search module later.
     pub fn new() -> Self {
         Self {
             providers: Vec::new(),
@@ -164,13 +156,15 @@ impl SearchRegistry {
 
     /// Register one provider. Order is preserved for stable fan-out
     /// and stable hit merging (see `query`).
-    #[allow(dead_code)] // public API: registered providers arrive in subsequent commits.
     pub fn register(&mut self, p: Arc<dyn Searchable>) {
         self.providers.push(p);
     }
 
     /// Registered module names, in registration order.
-    #[allow(dead_code)] // public API: surfaced by the search module.
+    ///
+    /// Used by the registry's own tests to assert which providers a config
+    /// produces; no production caller lists the providers it just registered.
+    #[cfg(test)]
     pub fn modules(&self) -> Vec<&'static str> {
         self.providers.iter().map(|p| p.module_name()).collect()
     }
@@ -186,7 +180,6 @@ impl SearchRegistry {
     ///    - Per-module internal cap is enforced by each provider (50, see ADR).
     ///    - Global `limit` defaults to 20; applied after merge + sort.
     /// 5. Empty result with no warnings is **not** an error (exit 0).
-    #[allow(dead_code)] // public API: consumed by the search module later.
     pub async fn query(
         &self,
         q: &SearchQuery,

@@ -382,7 +382,6 @@ const SEARCH_SPEC: LocalSearchSpec = LocalSearchSpec {
 /// - `ts` is `updated_at` (UTC, RFC3339) — the module's primary edit time
 ///   ([S005](../../../docs/adr/S005-time-semantics-scope.md)).
 /// - `snippet` is the first [`SNIPPET_MAX_CHARS`] chars of `content`.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub async fn search_for_search(account: &NoteAccount, q: &SearchQuery) -> Result<Vec<Hit>> {
     let pool = open(account).await?;
     LocalSearch::run(&pool, &SEARCH_SPEC, q, |r| {
@@ -423,14 +422,12 @@ fn snippet_from_content(content: &str, max_chars: usize) -> String {
 /// One provider per local account, searching the local SQLite store.
 /// Live-fetch-on-search is rejected (consistent with
 /// [S005](../../../docs/adr/S005-time-semantics-scope.md): local cache only).
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub struct NoteSearchProvider {
     account: NoteAccount,
 }
 
 impl NoteSearchProvider {
     /// Construct from a configured local account.
-    #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
     pub fn new(account: NoteAccount) -> Self {
         Self { account }
     }

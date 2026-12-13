@@ -275,14 +275,12 @@ pub async fn search_for_search(account: &BookmarkAccount, q: &SearchQuery) -> Re
 }
 
 /// Provider adapter: implements [`Searchable`] for one local bookmark account.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub struct BookmarkSearchProvider {
     account: BookmarkAccount,
 }
 
 impl BookmarkSearchProvider {
     /// Construct from a configured local account.
-    #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
     pub fn new(account: BookmarkAccount) -> Self {
         Self { account }
     }

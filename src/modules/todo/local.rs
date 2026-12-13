@@ -382,14 +382,12 @@ pub async fn search_for_search(account: &TodoAccount, q: &SearchQuery) -> Result
 }
 
 /// Provider adapter: implements [`Searchable`] for one local todo account.
-#[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
 pub struct TodoSearchProvider {
     account: TodoAccount,
 }
 
 impl TodoSearchProvider {
     /// Construct from a configured local account.
-    #[allow(dead_code)] // public API: wired into SearchRegistry in a later commit.
     pub fn new(account: TodoAccount) -> Self {
         Self { account }
     }
