@@ -25,7 +25,7 @@ use crate::modules::timeline::parse_source_list;
 use crate::modules::todo::local as todo_local;
 use crate::modules::{Executor, calendar, email, rss_items};
 use crate::output::Output;
-use crate::search::{Hit, SearchOutcome, SearchQuery, SearchRegistry};
+use crate::search::{Hit, LocalSearchProvider, SearchOutcome, SearchQuery, SearchRegistry};
 use crate::util::datetime::parse_since;
 
 /// Default per-module hard cap (matches what each provider uses
@@ -84,15 +84,27 @@ impl ConfigSearchBackend {
     pub fn build_registry(&self) -> SearchRegistry {
         let mut reg = SearchRegistry::new();
 
+        // The three SQL-backed modules register through one adapter; only the
+        // module id, the account and the entry point differ.
         for acc in &self.config.note.accounts {
-            reg.register(Arc::new(note_local::NoteSearchProvider::new(acc.clone())));
+            reg.register(Arc::new(LocalSearchProvider::new(
+                "note",
+                acc.clone(),
+                note_local::search_for_search_boxed,
+            )));
         }
         for acc in &self.config.todo.accounts {
-            reg.register(Arc::new(todo_local::TodoSearchProvider::new(acc.clone())));
+            reg.register(Arc::new(LocalSearchProvider::new(
+                "todo",
+                acc.clone(),
+                todo_local::search_for_search_boxed,
+            )));
         }
         for acc in &self.config.bookmark.accounts {
-            reg.register(Arc::new(bookmark_local::BookmarkSearchProvider::new(
+            reg.register(Arc::new(LocalSearchProvider::new(
+                "bookmark",
                 acc.clone(),
+                bookmark_local::search_for_search_boxed,
             )));
         }
         for acc in &self.config.calendar.accounts {

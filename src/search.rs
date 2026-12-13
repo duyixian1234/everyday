@@ -16,6 +16,8 @@
 //! via case-insensitive GLOB substring ([S003](../docs/adr/S003-query-semantics.md)).
 //! The GLOB builder lives here so every local provider can reuse it.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -319,6 +321,57 @@ pub struct HitDraft {
     pub snippet: String,
     pub url: Option<String>,
     pub ts: Option<DateTime<Utc>>,
+}
+
+/// How a local module searches: given its account and a query, box a future.
+///
+/// Declared as a higher-ranked fn pointer rather than a generic `F: Fn`, so one
+/// definition serves every account type. Without the explicit `for<'a, 'b>` the
+/// compiler infers two unrelated lifetimes and rejects the returned future.
+pub type LocalSearchFn<A> =
+    for<'a> fn(
+        &'a A,
+        &'a SearchQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<Hit>>> + Send + 'a>>;
+
+/// A [`Searchable`] adapter for one local SQLite account.
+///
+/// The three SQL-backed modules (note / todo / bookmark) each used to declare
+/// their own `XSearchProvider` struct, a `new`, and a `Searchable` impl whose
+/// body was the same four lines: reject an empty query, then delegate to that
+/// module's `search_for_search`. Only the module id and the account type varied,
+/// so those are constructor arguments now.
+pub struct LocalSearchProvider<A> {
+    module: &'static str,
+    account: A,
+    search: LocalSearchFn<A>,
+}
+
+impl<A> LocalSearchProvider<A> {
+    /// Build a provider for one account of `module`.
+    pub fn new(module: &'static str, account: A, search: LocalSearchFn<A>) -> Self {
+        Self {
+            module,
+            account,
+            search,
+        }
+    }
+}
+
+#[async_trait]
+impl<A: Send + Sync> Searchable for LocalSearchProvider<A> {
+    fn module_name(&self) -> &'static str {
+        self.module
+    }
+
+    async fn search(&self, q: &SearchQuery, _cfg: &Config) -> Result<Vec<Hit>> {
+        // Every local provider refuses an empty query rather than running a
+        // match-everything scan; kept in one place so it cannot be forgotten.
+        if q.raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        (self.search)(&self.account, q).await
+    }
 }
 
 /// Declarative description of one module's local SQLite search.

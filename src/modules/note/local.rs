@@ -13,13 +13,13 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use sqlx::{Row, SqlitePool};
 
-use crate::config::{Config, NoteAccount};
+use crate::config::NoteAccount;
 use crate::error::{AgentError, Result};
 use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::note::backend::{
     NoteAppended, NoteBackend, NoteCreated, NoteListEntry, NoteRead, NoteSummary, NoteUpdated,
 };
-use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
 const CREATE_NOTES_SQL: &str = "CREATE TABLE IF NOT EXISTS notes (\
     id TEXT PRIMARY KEY, \
@@ -400,6 +400,15 @@ pub async fn search_for_search(account: &NoteAccount, q: &SearchQuery) -> Result
     .await
 }
 
+/// Boxed entry point for [search_for_search], for the shared
+/// [crate::search::LocalSearchProvider] adapter.
+pub fn search_for_search_boxed<'a>(
+    account: &'a NoteAccount,
+    q: &'a SearchQuery,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Hit>>> + Send + 'a>> {
+    Box::pin(search_for_search(account, q))
+}
+
 /// Build a short snippet from the note body: first non-empty line,
 /// truncated at `max_chars`. Whitespace is normalized; trailing `…`
 /// marks truncation.
@@ -414,38 +423,6 @@ fn snippet_from_content(content: &str, max_chars: usize) -> String {
     } else {
         let truncated: String = first.chars().take(max_chars).collect();
         format!("{truncated}…")
-    }
-}
-
-/// Provider adapter: implements [`Searchable`] for one local note account.
-///
-/// One provider per local account, searching the local SQLite store.
-/// Live-fetch-on-search is rejected (consistent with
-/// [S005](../../../docs/adr/S005-time-semantics-scope.md): local cache only).
-pub struct NoteSearchProvider {
-    account: NoteAccount,
-}
-
-impl NoteSearchProvider {
-    /// Construct from a configured local account.
-    pub fn new(account: NoteAccount) -> Self {
-        Self { account }
-    }
-}
-
-#[async_trait]
-impl Searchable for NoteSearchProvider {
-    fn module_name(&self) -> &'static str {
-        "note"
-    }
-
-    async fn search(&self, q: &SearchQuery, _cfg: &Config) -> Result<Vec<Hit>> {
-        // Local provider: skip silently on empty query (the aggregator
-        // already enforces non-empty raw, but defensive).
-        if q.raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        search_for_search(&self.account, q).await
     }
 }
 

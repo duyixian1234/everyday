@@ -8,11 +8,11 @@
 use async_trait::async_trait;
 use sqlx::Row;
 
-use crate::config::{BookmarkAccount, Config};
+use crate::config::BookmarkAccount;
 use crate::error::Result;
 use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkBackend, BookmarkItem};
 use crate::modules::local::{connect, resolve_db_path};
-use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
 /// Table creation statements: the bookmark master table + the tag association table.
 const CREATE_BOOKMARKS_SQL: &str = "CREATE TABLE IF NOT EXISTS bookmarks (\
@@ -274,30 +274,13 @@ pub async fn search_for_search(account: &BookmarkAccount, q: &SearchQuery) -> Re
     .await
 }
 
-/// Provider adapter: implements [`Searchable`] for one local bookmark account.
-pub struct BookmarkSearchProvider {
-    account: BookmarkAccount,
-}
-
-impl BookmarkSearchProvider {
-    /// Construct from a configured local account.
-    pub fn new(account: BookmarkAccount) -> Self {
-        Self { account }
-    }
-}
-
-#[async_trait]
-impl Searchable for BookmarkSearchProvider {
-    fn module_name(&self) -> &'static str {
-        "bookmark"
-    }
-
-    async fn search(&self, q: &SearchQuery, _cfg: &Config) -> Result<Vec<Hit>> {
-        if q.raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        search_for_search(&self.account, q).await
-    }
+/// Boxed entry point for [search_for_search], for the shared
+/// [crate::search::LocalSearchProvider] adapter.
+pub fn search_for_search_boxed<'a>(
+    account: &'a BookmarkAccount,
+    q: &'a SearchQuery,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Hit>>> + Send + 'a>> {
+    Box::pin(search_for_search(account, q))
 }
 
 #[cfg(test)]

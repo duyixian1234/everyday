@@ -8,13 +8,13 @@
 use async_trait::async_trait;
 use sqlx::Row;
 
-use crate::config::{Config, TodoAccount};
+use crate::config::TodoAccount;
 use crate::error::{AgentError, Result};
 use crate::modules::local::{connect, resolve_db_path};
 use crate::modules::todo::backend::{
     STATUS_DONE, STATUS_TODO, TodoAdded, TodoBackend, TodoDeleted, TodoItem, TodoStatusSet,
 };
-use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
+use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery};
 
 /// Table creation SQL: the todos table (includes the `updated_at` column used for timeline incremental pulls).
 const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS todos (\
@@ -381,30 +381,13 @@ pub async fn search_for_search(account: &TodoAccount, q: &SearchQuery) -> Result
     .await
 }
 
-/// Provider adapter: implements [`Searchable`] for one local todo account.
-pub struct TodoSearchProvider {
-    account: TodoAccount,
-}
-
-impl TodoSearchProvider {
-    /// Construct from a configured local account.
-    pub fn new(account: TodoAccount) -> Self {
-        Self { account }
-    }
-}
-
-#[async_trait]
-impl Searchable for TodoSearchProvider {
-    fn module_name(&self) -> &'static str {
-        "todo"
-    }
-
-    async fn search(&self, q: &SearchQuery, _cfg: &Config) -> Result<Vec<Hit>> {
-        if q.raw.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-        search_for_search(&self.account, q).await
-    }
+/// Boxed entry point for [search_for_search], for the shared
+/// [crate::search::LocalSearchProvider] adapter.
+pub fn search_for_search_boxed<'a>(
+    account: &'a TodoAccount,
+    q: &'a SearchQuery,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Hit>>> + Send + 'a>> {
+    Box::pin(search_for_search(account, q))
 }
 
 #[cfg(test)]
