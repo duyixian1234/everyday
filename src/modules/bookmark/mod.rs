@@ -14,17 +14,15 @@
 pub mod backend;
 pub mod local;
 
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::config::BookmarkModuleConfig;
 use crate::error::{AgentError, Result};
+use crate::modules::Executor;
 use crate::modules::bookmark::backend::{BookmarkAdded, BookmarkItem};
 use crate::modules::bookmark::local::LocalBookmarkBackend;
 use crate::modules::local::parse_tags;
-use crate::modules::{Executor, parse_simple_args};
 use crate::output::Output;
 
 /// Detect the current render mode. The JSON global flag is decided uniformly by the
@@ -88,15 +86,15 @@ impl Executor for BookmarkModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
+        let flags = args.flags();
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
         let backend = LocalBookmarkBackend::new(account.clone());
-        dispatch(&backend, action, &flags, &positional).await
+        dispatch(&backend, action, args).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check.
@@ -109,9 +107,10 @@ impl Executor for BookmarkModule {
 pub(crate) async fn dispatch(
     backend: &LocalBookmarkBackend,
     action: &str,
-    flags: &HashMap<String, String>,
-    positional: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
+    let flags = args.flags();
+    let positional = args.positional();
     match action {
         "add" => {
             let url = flags
@@ -195,6 +194,19 @@ fn render_list(items: Vec<BookmarkItem>) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    /// Build `ParsedArgs` from a flags map + positional list for a test.
+    fn parsed_list(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &[])
+    }
+
+    fn parsed_from(
+        flags: &std::collections::HashMap<String, String>,
+        positional: &[String],
+    ) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_parts(flags.clone(), Vec::new(), positional.to_vec())
+    }
     use crate::util::json_mode;
 
     #[test]
@@ -240,7 +252,9 @@ mod tests {
             .unwrap();
 
         let flags = HashMap::new();
-        let out = dispatch(&backend, "list", &flags, &[]).await.unwrap();
+        let out = dispatch(&backend, "list", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "url", "tags"]);
@@ -312,7 +326,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_search_passes_query_and_renders() {
         let (backend, _db) = seeded().await;
-        let out = dispatch(&backend, "search", &HashMap::new(), &["示例".to_string()])
+        let out = dispatch(&backend, "search", &parsed_list(&["示例"]))
             .await
             .unwrap();
         match out {
@@ -331,7 +345,7 @@ mod tests {
     async fn dispatch_search_matches_tag_and_empty_on_miss() {
         let (backend, _db) = seeded().await;
 
-        let hit = dispatch(&backend, "search", &HashMap::new(), &["rust".to_string()])
+        let hit = dispatch(&backend, "search", &parsed_list(&["rust"]))
             .await
             .unwrap();
         match hit {
@@ -339,7 +353,7 @@ mod tests {
             other => panic!("expected Records, got {other:?}"),
         }
 
-        let miss = dispatch(&backend, "search", &HashMap::new(), &["nope".to_string()])
+        let miss = dispatch(&backend, "search", &parsed_list(&["nope"]))
             .await
             .unwrap();
         match miss {
@@ -351,7 +365,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_search_without_query_errors() {
         let (backend, _db) = seeded().await;
-        let err = dispatch(&backend, "search", &HashMap::new(), &[])
+        let err = dispatch(&backend, "search", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
@@ -362,7 +376,7 @@ mod tests {
         let (backend, _db) = seeded().await;
         let mut flags = HashMap::new();
         flags.insert("limit".into(), "abc".into());
-        let err = dispatch(&backend, "search", &flags, &["x".to_string()])
+        let err = dispatch(&backend, "search", &parsed_from(&flags, &["x".to_string()]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");

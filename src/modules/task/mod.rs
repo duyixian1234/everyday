@@ -9,7 +9,6 @@ use crate::error::{AgentError, Result};
 use crate::modules::{ActionArgSpec, Executor, HealthStatus, ModuleArgSpec, Positional};
 use crate::output::{Output, TypedValue};
 use crate::shared::request_context::RequestContext;
-use crate::util::args::parse_simple_args;
 
 pub mod runner;
 pub mod scheduler;
@@ -102,7 +101,12 @@ impl Executor for TaskModule {
         }
     }
 
-    async fn execute(&self, action: &str, args: &[String], ctx: &RequestContext) -> Result<Output> {
+    async fn execute(
+        &self,
+        action: &str,
+        args: &crate::util::args::ParsedArgs,
+        ctx: &RequestContext,
+    ) -> Result<Output> {
         match action {
             "add" => self.add(args),
             "run" => self.run(args, ctx).await,
@@ -125,8 +129,9 @@ impl Executor for TaskModule {
 }
 
 impl TaskModule {
-    fn add(&self, args: &[String]) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
+    fn add(&self, args: &crate::util::args::ParsedArgs) -> Result<Output> {
+        let flags = args.flags();
+        let positional = args.positional();
         let name = positional.first().ok_or_else(|| {
             AgentError::InvalidArgument("usage: everyday task add <name> --command <cmd>".into())
         })?;
@@ -136,9 +141,9 @@ impl TaskModule {
         let task = TaskConfig {
             command,
             args: flags.get("args").cloned().unwrap_or_default(),
-            allow_extra_args: parse_bool_flag(&flags, "allow-extra-args", false)?,
-            timeout_secs: parse_u64_flag(&flags, "timeout", 60)?,
-            capture_output: parse_bool_flag(&flags, "capture-output", false)?,
+            allow_extra_args: parse_bool_flag(flags, "allow-extra-args", false)?,
+            timeout_secs: parse_u64_flag(flags, "timeout", 60)?,
+            capture_output: parse_bool_flag(flags, "capture-output", false)?,
             schedule: flags
                 .get("schedule")
                 .cloned()
@@ -156,8 +161,12 @@ impl TaskModule {
         }
     }
 
-    async fn run(&self, args: &[String], ctx: &RequestContext) -> Result<Output> {
-        let name = args.first().ok_or_else(|| {
+    async fn run(
+        &self,
+        args: &crate::util::args::ParsedArgs,
+        ctx: &RequestContext,
+    ) -> Result<Output> {
+        let name = args.positional_first().ok_or_else(|| {
             AgentError::InvalidArgument("usage: everyday task run <name> [-- extra...]".into())
         })?;
         let task = self
@@ -172,7 +181,7 @@ impl TaskModule {
             runner::RelayMode::Terminal
         };
         let store = self.task_store().await?;
-        let record = runner::run(store, name, task, &args[1..], relay).await?;
+        let record = runner::run(store, name, task, &args.positional()[1..], relay).await?;
         // Mirror the child's exit status on the request context so the CLI
         // process exits with it; MCP ignores it (no process exit), reading
         // `status`/`exit_code` from `_result` instead ([R023]).
@@ -237,8 +246,8 @@ impl TaskModule {
         }
     }
 
-    async fn remove(&self, args: &[String]) -> Result<Output> {
-        let (_flags, positional) = parse_simple_args(args);
+    async fn remove(&self, args: &crate::util::args::ParsedArgs) -> Result<Output> {
+        let positional = args.positional();
         let name = positional.first().ok_or_else(|| {
             AgentError::InvalidArgument("usage: everyday task remove <name>".into())
         })?;
@@ -267,12 +276,13 @@ impl TaskModule {
         }
     }
 
-    async fn history(&self, args: &[String]) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
+    async fn history(&self, args: &crate::util::args::ParsedArgs) -> Result<Output> {
+        let positional = args.positional();
+        let flags = args.flags();
         let name = positional.first().ok_or_else(|| {
             AgentError::InvalidArgument("usage: everyday task history <name> [--limit N]".into())
         })?;
-        let limit = parse_usize_flag(&flags, "limit", 20)?;
+        let limit = parse_usize_flag(flags, "limit", 20)?;
         let store = self.task_store().await?;
         let history = store.history(name, limit).await?;
         if crate::util::json_mode::is_json() {

@@ -22,7 +22,6 @@ use crate::config::Config;
 use crate::error::{AgentError, Result};
 use crate::modules::sync::client::ReqwestClient;
 use crate::modules::{Executor, ModuleArgSpec, Output};
-use crate::util::args::parse_simple_args;
 
 pub mod client;
 pub mod engine;
@@ -342,13 +341,13 @@ impl Executor for SyncModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
+        let flags = args.flags();
         if action != "sync" {
             return Err(AgentError::UnknownAction(format!("sync {action}")));
         }
-        let (flags, _positional) = parse_simple_args(args);
         let push_only = flags.contains_key("push-only");
         let pull_only = flags.contains_key("pull-only");
         let force = flags.contains_key("force");

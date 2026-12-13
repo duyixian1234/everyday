@@ -15,7 +15,6 @@
 pub mod backend;
 pub mod local;
 
-use std::collections::HashMap;
 use std::io::{IsTerminal, Read};
 
 use async_trait::async_trait;
@@ -102,15 +101,12 @@ impl Executor for NoteModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
-        let (flags, multi, positional) = parse_args(args);
-        let account = self
-            .config
-            .resolve_account(flags.get("account").map(|s| s.as_str()))?;
+        let account = self.config.resolve_account(args.get_str("account"))?;
         let backend = LocalNoteBackend::new(account.clone());
-        dispatch(&backend, account, action, &flags, &multi, &positional).await
+        dispatch(&backend, account, action, args).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check, so the
@@ -130,57 +126,47 @@ async fn dispatch(
     backend: &LocalNoteBackend,
     account: &NoteAccount,
     action: &str,
-    flags: &HashMap<String, String>,
-    multi: &[(String, String)],
-    positional: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
     match action {
         "search" => {
-            let query = flags.get("query").ok_or_else(|| {
+            let query = args.get_str("query").ok_or_else(|| {
                 AgentError::InvalidArgument("search requires --query <keyword>".into())
             })?;
-            let limit: usize = flags
-                .get("limit")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(10)
-                .min(100);
+            let limit = args.parse_flag::<usize>("limit").unwrap_or(10).min(100);
             let results = backend.search(query, limit).await?;
             Ok(render_search(results))
         }
         "list" => {
-            let limit: usize = flags
-                .get("limit")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(50)
-                .min(100);
+            let limit = args.parse_flag::<usize>("limit").unwrap_or(50).min(100);
             let rows = backend.list(limit).await?;
             Ok(render_list(rows))
         }
         "create" => {
-            let title = flags.get("title").ok_or_else(|| {
+            let title = args.get_str("title").ok_or_else(|| {
                 AgentError::InvalidArgument("create requires --title <title>".into())
             })?;
-            let props = split_props(multi)?;
+            let props = split_props(args)?;
             let created = backend.create(title, &props).await?;
             Ok(render_create(created))
         }
         "read" => {
-            let page_id = resolve_page_id(account, positional)?;
+            let page_id = resolve_page_id(account, args.positional())?;
             let detail = backend.read(&page_id).await?;
             Ok(render_read(detail))
         }
         "append" => {
-            let page_id = resolve_page_id(account, positional)?;
-            let text = resolve_append_text(flags)?;
+            let page_id = resolve_page_id(account, args.positional())?;
+            let text = resolve_append_text(args)?;
             let appended = backend.append(&page_id, &text).await?;
             Ok(render_append(appended))
         }
         "update" => {
-            let page_id = positional
-                .first()
+            let page_id = args
+                .positional_first()
                 .ok_or_else(|| AgentError::InvalidArgument("update requires <id>".into()))?
                 .clone();
-            let props = split_props(multi)?;
+            let props = split_props(args)?;
             let updated = backend.update(&page_id, &props).await?;
             Ok(render_update(updated))
         }
@@ -188,57 +174,15 @@ async fn dispatch(
     }
 }
 
-// ============ Argument parsing ============
+// ============ Argument helpers ============
 //
-// Unlike `parse_simple_args`, note's `--prop` may repeat and its value contains a colon,
-// so a dedicated parser is implemented: single-value flags take the last occurrence, while
-// repeated flags (e.g. prop) are collected separately into an ordered list.
-
-/// Parse result: `(single-value flags, repeated-flag list, positional args)`.
-type ParsedArgs = (HashMap<String, String>, Vec<(String, String)>, Vec<String>);
-
-fn parse_args(args: &[String]) -> ParsedArgs {
-    let mut flags: HashMap<String, String> = HashMap::new();
-    let mut multi: Vec<(String, String)> = Vec::new();
-    let mut positional: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if let Some(stripped) = a.strip_prefix("--") {
-            if let Some((k, v)) = stripped.split_once('=') {
-                push_flag(&mut flags, &mut multi, k, v.to_string());
-            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                push_flag(&mut flags, &mut multi, stripped, args[i + 1].clone());
-                i += 1;
-            } else {
-                push_flag(&mut flags, &mut multi, stripped, "true".to_string());
-            }
-        } else {
-            positional.push(a.clone());
-        }
-        i += 1;
-    }
-    (flags, multi, positional)
-}
-
-/// Insert a flag into the single-value map; repeated flags like `prop` also go into the `multi` list.
-fn push_flag(
-    flags: &mut HashMap<String, String>,
-    multi: &mut Vec<(String, String)>,
-    key: &str,
-    value: String,
-) {
-    flags.insert(key.to_string(), value.clone());
-    if key == "prop" {
-        multi.push((key.to_string(), value));
-    }
-}
+// Generic parsing (including repeatable flags such as `--prop`) lives in
+// `util::args::ParsedArgs`; the module only decodes the K:V shape here.
 
 /// Split a `("prop", "K:V")` list into `(K, V)` pairs (validates the `K:V` shape).
-fn split_props(multi: &[(String, String)]) -> Result<Vec<(String, String)>> {
+fn split_props(args: &crate::util::args::ParsedArgs) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    for (_, kv) in multi {
+    for kv in args.multi("prop") {
         let (k, v) = kv
             .split_once(':')
             .ok_or_else(|| AgentError::InvalidArgument(format!("prop must be K:V, got '{kv}'")))?;
@@ -260,8 +204,8 @@ fn resolve_page_id(account: &NoteAccount, positional: &[String]) -> Result<Strin
 }
 
 /// Resolve the `append` text source: `--text`, else piped stdin (error if stdin is a TTY).
-fn resolve_append_text(flags: &HashMap<String, String>) -> Result<String> {
-    match flags.get("text") {
+fn resolve_append_text(args: &crate::util::args::ParsedArgs) -> Result<String> {
+    match args.get("text") {
         Some(t) => Ok(t.clone()),
         None => {
             if std::io::stdin().is_terminal() {
@@ -399,48 +343,58 @@ fn render_update(d: NoteUpdated) -> Output {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parse_args_handles_repeated_prop() {
-        let args: Vec<String> = [
-            "--title",
-            "Rust 异步",
-            "--prop",
-            "类型:文章",
-            "--prop=状态:未读",
-            "--prop",
-            "URL:https://x",
-            "page_id_here",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let (flags, multi, positional) = parse_args(&args);
-        assert_eq!(flags.get("title"), Some(&"Rust 异步".to_string()));
-        // Single-value flag keeps the last prop value (fallback only; real logic uses multi).
-        assert_eq!(positional, vec!["page_id_here"]);
-        assert_eq!(multi.len(), 3);
-        assert_eq!(multi[0], ("prop".to_string(), "类型:文章".to_string()));
-        assert_eq!(multi[1], ("prop".to_string(), "状态:未读".to_string()));
-        assert_eq!(multi[2], ("prop".to_string(), "URL:https://x".to_string()));
+    /// Build `ParsedArgs` from argv for a test.
+    fn parsed(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &["prop"])
     }
 
+    /// `--prop` is declared repeatable in the note spec, so `ParsedArgs` collects
+    /// it into `multi` in order while the single-value flags land in `flags`.
+    ///
+    /// This replaces a test of the module's own parser, which is gone: generic
+    /// parsing (including repeatable flags) lives in `util::args::ParsedArgs`.
+    #[test]
+    fn prop_is_collected_as_a_repeatable_flag() {
+        let parsed = crate::util::args::ParsedArgs::from_argv(
+            &[
+                "--title",
+                "Rust 异步",
+                "--prop",
+                "类型:文章",
+                "--prop=状态:未读",
+                "--prop",
+                "URL:https://x",
+                "page_id_here",
+            ],
+            &["prop"],
+        );
+        assert_eq!(parsed.get_str("title"), Some("Rust 异步"));
+        assert_eq!(parsed.positional(), ["page_id_here"]);
+        let props: Vec<&String> = parsed.multi("prop").collect();
+        assert_eq!(
+            props,
+            vec![
+                &"类型:文章".to_string(),
+                &"状态:未读".to_string(),
+                &"URL:https://x".to_string()
+            ]
+        );
+    }
     #[test]
     fn split_props_parses_kv() {
-        let multi = vec![
-            ("prop".to_string(), "类型:文章".to_string()),
-            ("prop".to_string(), "状态:未读".to_string()),
-        ];
-        let out = split_props(&multi).unwrap();
+        let parsed = crate::util::args::ParsedArgs::from_argv(
+            &["--prop", "类型:文章", "--prop", "状态:未读"],
+            &["prop"],
+        );
+        let out = split_props(&parsed).unwrap();
         assert_eq!(out[0], ("类型".to_string(), "文章".to_string()));
         assert_eq!(out[1], ("状态".to_string(), "未读".to_string()));
     }
-
     #[test]
     fn split_props_rejects_missing_colon() {
-        let multi = vec![("prop".to_string(), "invalid".to_string())];
-        assert!(split_props(&multi).is_err());
+        let parsed = crate::util::args::ParsedArgs::from_argv(&["--prop", "invalid"], &["prop"]);
+        assert!(split_props(&parsed).is_err());
     }
-
     /// The full action path — parse → local backend → render — against a real
     /// in-memory SQLite database.
     ///
@@ -458,12 +412,9 @@ mod tests {
         let backend = LocalNoteBackend::new(account.clone());
         backend.create("Rust 笔记", &[]).await.unwrap();
 
-        let mut flags = HashMap::new();
-        flags.insert("query".into(), "rust".into());
+        let args = parsed(&["--query", "rust"]);
 
-        let out = dispatch(&backend, &account, "search", &flags, &[], &[])
-            .await
-            .unwrap();
+        let out = dispatch(&backend, &account, "search", &args).await.unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "last_edited"]);

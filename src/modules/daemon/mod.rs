@@ -21,7 +21,6 @@ use crate::modules::daemon::cycle::{CycleLoopOptions, CycleResult, run_cycle, ru
 use crate::modules::daemon::state::{DaemonSources, DaemonState};
 use crate::modules::{ActionArgSpec, Executor, ModuleArgSpec, Output};
 use crate::shared::request_context::RequestContext;
-use crate::util::args::parse_simple_args;
 
 pub mod cycle;
 pub mod state;
@@ -75,7 +74,7 @@ impl Executor for DaemonModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &RequestContext,
     ) -> Result<Output> {
         match action {
@@ -88,7 +87,7 @@ impl Executor for DaemonModule {
 
 impl DaemonModule {
     /// `daemon run [--once] [--sources mail,rss]`.
-    async fn run(&self, args: &[String]) -> Result<Output> {
+    async fn run(&self, args: &crate::util::args::ParsedArgs) -> Result<Output> {
         // The `enabled` switch is the "should this process be resident" gate:
         // a service-manager restart loop must not spin an empty process (ADR
         // F016). Checked before any cycle work so a disabled daemon fails fast.
@@ -235,7 +234,7 @@ impl DaemonModule {
 
     /// `daemon status [--json]` — read the state file, probe pid liveness,
     /// and report whether the daemon is actually running (t3).
-    async fn status(&self, _args: &[String]) -> Result<Output> {
+    async fn status(&self, _args: &crate::util::args::ParsedArgs) -> Result<Output> {
         let Some(mut state) = state::read()? else {
             // No state file — daemon never started (or state was deleted).
             if crate::util::json_mode::is_json() {
@@ -263,8 +262,11 @@ impl DaemonModule {
 
 /// Parse `daemon run` flags: `--once` (bool) and `--sources` (comma list,
 /// overriding the config whitelist; empty string → empty list = all sources).
-fn parse_run_args(args: &[String], config_sources: &[String]) -> (bool, Vec<String>) {
-    let (flags, _) = parse_simple_args(args);
+fn parse_run_args(
+    args: &crate::util::args::ParsedArgs,
+    config_sources: &[String],
+) -> (bool, Vec<String>) {
+    let flags = args.flags();
     let once = flags.contains_key("once");
     let sources: Vec<String> = match flags.get("sources") {
         Some(s) => s
@@ -455,7 +457,11 @@ mod tests {
     #[tokio::test]
     async fn run_refuses_when_disabled() {
         let err = daemon_module(false)
-            .execute("run", &[], &RequestContext::cli("t1".into()))
+            .execute(
+                "run",
+                &crate::util::args::ParsedArgs::default(),
+                &RequestContext::cli("t1".into()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "ConfigError");
@@ -468,22 +474,28 @@ mod tests {
 
     #[test]
     fn parse_run_args_once_flag() {
-        let (once, sources) = parse_run_args(&["--once".into()], &[]);
+        let (once, sources) = parse_run_args(
+            &crate::util::args::ParsedArgs::from_argv(&["--once"], &[]),
+            &[],
+        );
         assert!(once);
         assert!(sources.is_empty());
     }
 
     #[test]
     fn parse_run_args_sources_override() {
-        let (once, sources) =
-            parse_run_args(&["--sources".into(), "mail,rss".into()], &["cal".into()]);
+        let (once, sources) = parse_run_args(
+            &crate::util::args::ParsedArgs::from_argv(&["--sources", "mail,rss"], &[]),
+            &["cal".into()],
+        );
         assert!(!once);
         assert_eq!(sources, vec!["mail", "rss"]);
     }
 
     #[test]
     fn parse_run_args_defaults_to_config_sources() {
-        let (once, sources) = parse_run_args(&[], &["mail".into()]);
+        let (once, sources) =
+            parse_run_args(&crate::util::args::ParsedArgs::default(), &["mail".into()]);
         assert!(!once);
         assert_eq!(sources, vec!["mail"]);
     }
@@ -491,7 +503,7 @@ mod tests {
     #[test]
     fn parse_run_args_sources_ignores_empty_tokens() {
         let (_, sources) = parse_run_args(
-            &["--sources".into(), "mail,, rss ,".into()],
+            &crate::util::args::ParsedArgs::from_argv(&["--sources", "mail,, rss ,"], &[]),
             &["cal".into()],
         );
         assert_eq!(sources, vec!["mail", "rss"]);
@@ -500,7 +512,11 @@ mod tests {
     #[tokio::test]
     async fn unknown_action_rejected() {
         let err = daemon_module(true)
-            .execute("stop", &[], &RequestContext::cli("t1".into()))
+            .execute(
+                "stop",
+                &crate::util::args::ParsedArgs::default(),
+                &RequestContext::cli("t1".into()),
+            )
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "UnknownAction");

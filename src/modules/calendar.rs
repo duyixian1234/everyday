@@ -28,7 +28,7 @@ use tower_http::auth::AddAuthorization;
 
 use crate::config::{CalendarAccount, CalendarModuleConfig, Config};
 use crate::error::{AgentError, Result};
-use crate::modules::{Executor, parse_simple_args};
+use crate::modules::Executor;
 use crate::output::Output;
 use crate::search::{Hit, SearchQuery, Searchable};
 
@@ -201,8 +201,9 @@ pub fn for_account(account: &CalendarAccount) -> Result<Box<dyn CalBackend>> {
 async fn dispatch(
     backend: &dyn CalBackend,
     action: &str,
-    flags: &HashMap<String, String>,
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
+    let flags = args.flags();
     match action {
         "calendars" => {
             let calendars = backend.calendars().await?;
@@ -379,15 +380,15 @@ impl Executor for CalendarModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
+        let flags = args.flags();
         // Recognize an unknown action early (pitfall 10: avoid surfacing AuthError instead
         // of UnknownAction when the password is empty).
         if !matches!(action, "calendars" | "list" | "add" | "delete") {
             return Err(AgentError::UnknownAction(format!("cal {action}")));
         }
-        let (flags, _) = parse_simple_args(args);
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
@@ -406,7 +407,7 @@ impl Executor for CalendarModule {
                 as Box<dyn CalBackend>,
             Err(_) => backend,
         };
-        dispatch(backend.as_ref(), action, &flags).await
+        dispatch(backend.as_ref(), action, args).await
     }
 
     /// P3 health: cache DB openable + default account's keyring credential
@@ -1406,6 +1407,14 @@ impl Searchable for CalSearchProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build `ParsedArgs` from a flags map + positional list for a test.
+    fn parsed_from(
+        flags: &std::collections::HashMap<String, String>,
+        positional: &[String],
+    ) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_parts(flags.clone(), Vec::new(), positional.to_vec())
+    }
     use chrono::{Local, TimeZone, Utc};
 
     // ---- P1 service layer (F012) ----
@@ -1937,7 +1946,9 @@ mod tests {
             }],
             ..Default::default()
         };
-        let out = dispatch(&mock, "calendars", &HashMap::new()).await.unwrap();
+        let out = dispatch(&mock, "calendars", &parsed_from(&HashMap::new(), &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["路径", "名称", "颜色"]);
@@ -1962,7 +1973,9 @@ mod tests {
         };
         let mut flags = HashMap::new();
         flags.insert("date".into(), "2026-08-05".into());
-        let out = dispatch(&mock, "list", &flags).await.unwrap();
+        let out = dispatch(&mock, "list", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["路径", "UID", "开始", "结束", "主题", "地点"]);
@@ -1986,14 +1999,18 @@ mod tests {
     async fn dispatch_add_requires_title_start_end() {
         let mock = MockCalBackend::default();
         // Missing --title -> InvalidArgument before the backend is called.
-        let err = dispatch(&mock, "add", &HashMap::new()).await.unwrap_err();
+        let err = dispatch(&mock, "add", &parsed_from(&HashMap::new(), &[]))
+            .await
+            .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
         // Complete request renders the receipt.
         let mut flags = HashMap::new();
         flags.insert("title".into(), "meeting".into());
         flags.insert("start".into(), "2026-08-05T10:00:00Z".into());
         flags.insert("end".into(), "2026-08-05T11:00:00Z".into());
-        let out = dispatch(&mock, "add", &flags).await.unwrap();
+        let out = dispatch(&mock, "add", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         assert_eq!(
             out.render(crate::output::RenderMode::Text),
             "event added: /cal/meeting.ics (etag: abc)"
@@ -2003,13 +2020,15 @@ mod tests {
     #[tokio::test]
     async fn dispatch_delete_requires_id() {
         let mock = MockCalBackend::default();
-        let err = dispatch(&mock, "delete", &HashMap::new())
+        let err = dispatch(&mock, "delete", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
         let mut flags = HashMap::new();
         flags.insert("id".into(), "/cal/e1.ics".into());
-        let out = dispatch(&mock, "delete", &flags).await.unwrap();
+        let out = dispatch(&mock, "delete", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         assert_eq!(
             out.render(crate::output::RenderMode::Text),
             "deleted: /cal/e1.ics"

@@ -37,7 +37,6 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::error::{AgentError, Result};
-use crate::modules::parse_simple_args;
 use crate::modules::{Executor, ModuleArgSpec};
 use crate::output::{Output, TypedValue};
 use crate::search::Searchable;
@@ -139,7 +138,7 @@ impl Executor for MemoryModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
         let backend = backend::for_default();
@@ -161,14 +160,14 @@ impl Executor for MemoryModule {
 async fn dispatch(
     backend: &dyn backend::MemoryBackend,
     action: &str,
-    args: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
-    let (flags, positional) = parse_simple_args(args);
+    let flags = args.flags();
     let json_mode = crate::util::json_mode::is_json();
 
     match action {
         "add" => {
-            let (s, p, o) = take_pos3(&positional, "memory add")?;
+            let (s, p, o) = take_pos3(args.positional(), "memory add")?;
             let result = backend
                 .add(
                     &s,
@@ -181,7 +180,7 @@ async fn dispatch(
             Ok(render_fact(&result, "added", json_mode))
         }
         "get" => {
-            let subject = take_pos1(&positional, "memory get")?;
+            let subject = take_pos1(args.positional(), "memory get")?;
             let result = backend.get(&subject).await?;
             Ok(render_query(
                 &result,
@@ -190,7 +189,7 @@ async fn dispatch(
             ))
         }
         "relation" => {
-            let (subject, predicate) = take_pos2(&positional, "memory relation")?;
+            let (subject, predicate) = take_pos2(args.positional(), "memory relation")?;
             let result = backend.relation(&subject, &predicate).await?;
             Ok(render_query(
                 &result,
@@ -207,12 +206,12 @@ async fn dispatch(
             Ok(render_query(&result, "memory list", json_mode))
         }
         "delete" => {
-            let (s, p, o) = take_pos3(&positional, "memory delete")?;
+            let (s, p, o) = take_pos3(args.positional(), "memory delete")?;
             let result = backend.delete(&s, &p, &o).await?;
             Ok(render_delete(&result, json_mode))
         }
         "graph" => {
-            let subject = take_pos1(&positional, "memory graph")?;
+            let subject = take_pos1(args.positional(), "memory graph")?;
             let depth: Option<u8> = flags.get("depth").and_then(|s| s.parse().ok());
             let include_deleted = flags
                 .get("include-deleted")
@@ -222,7 +221,7 @@ async fn dispatch(
             Ok(render_graph(&tree, json_mode))
         }
         "history" => {
-            let (s, p, o) = take_pos3(&positional, "memory history")?;
+            let (s, p, o) = take_pos3(args.positional(), "memory history")?;
             let result = backend.history(&s, &p, &o).await?;
             Ok(render_history(&result, json_mode))
         }
@@ -523,6 +522,12 @@ pub fn search_provider() -> Arc<dyn Searchable> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build ParsedArgs from argv for a test, mirroring what the dispatcher
+    /// would hand xecute.
+    fn parsed(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &[])
+    }
     use crate::modules::memory::store;
 
     /// Serializes e2e tests that write the real `~/.config/everyday/memory.db`.
@@ -872,15 +877,15 @@ mod tests {
         let out = dispatch(
             &mock,
             "add",
-            &[
-                "user".to_string(),
-                "prefers".to_string(),
-                "go".to_string(),
-                "--confidence".to_string(),
-                "0.7".to_string(),
-                "--source".to_string(),
-                "cli".to_string(),
-            ],
+            &parsed(&[
+                "user",
+                "prefers",
+                "go",
+                "--confidence",
+                "0.7",
+                "--source",
+                "cli",
+            ]),
         )
         .await
         .unwrap();
@@ -905,7 +910,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let out = dispatch(&mock, "list", &["--limit".to_string(), "1".to_string()])
+        let out = dispatch(&mock, "list", &parsed(&["--limit", "1"]))
             .await
             .unwrap();
         assert_eq!(*mock.last_list_limit.lock().unwrap(), Some(1));
@@ -923,7 +928,7 @@ mod tests {
             ..Default::default()
         };
         crate::util::json_mode::set_json_mode(true);
-        let out = dispatch(&mock, "get", &["user".to_string()]).await.unwrap();
+        let out = dispatch(&mock, "get", &parsed(&["user"])).await.unwrap();
         crate::util::json_mode::set_json_mode(false);
         if let Output::Json(v) = out {
             assert_eq!(v["count"], 1);
@@ -946,7 +951,7 @@ mod tests {
         };
         // Explicitly NOT json mode — the default for these tests.
         crate::util::json_mode::set_json_mode(false);
-        let out = dispatch(&mock, "export", &[]).await.unwrap();
+        let out = dispatch(&mock, "export", &parsed(&[])).await.unwrap();
         match out {
             Output::Json(v) => {
                 assert_eq!(v["export_version"], actions::EXPORT_VERSION);
@@ -964,7 +969,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_export_empty_is_zero_count() {
         let mock = MockMemoryBackend::default();
-        let out = dispatch(&mock, "export", &[]).await.unwrap();
+        let out = dispatch(&mock, "export", &parsed(&[])).await.unwrap();
         match out {
             Output::Json(v) => {
                 assert_eq!(v["count"], 0);
@@ -977,14 +982,14 @@ mod tests {
     #[tokio::test]
     async fn dispatch_unknown_action_errors() {
         let mock = MockMemoryBackend::default();
-        let err = dispatch(&mock, "bogus", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "bogus", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "UnknownAction");
     }
 
     #[tokio::test]
     async fn dispatch_missing_positional_errors() {
         let mock = MockMemoryBackend::default();
-        let err = dispatch(&mock, "add", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "add", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 }

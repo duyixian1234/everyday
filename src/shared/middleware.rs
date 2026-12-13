@@ -117,7 +117,7 @@ pub async fn run_with_middleware(
     module_name: &str,
     module: &dyn crate::modules::Executor,
     action: &str,
-    args: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
     let started = Instant::now();
     for m in middleware {
@@ -164,7 +164,7 @@ mod tests {
         async fn execute(
             &self,
             _action: &str,
-            _args: &[String],
+            _args: &crate::util::args::ParsedArgs,
             _ctx: &RequestContext,
         ) -> Result<Output> {
             Ok(Output::text("ok"))
@@ -205,9 +205,16 @@ mod tests {
         let stack: Vec<Box<dyn Middleware>> =
             vec![Box::new(RecordingMiddleware { log: log.clone() })];
         let module: Box<dyn Executor> = Box::new(EchoModule);
-        let out = run_with_middleware(&stack, &test_ctx(), "echo", module.as_ref(), "echo", &[])
-            .await
-            .unwrap();
+        let out = run_with_middleware(
+            &stack,
+            &test_ctx(),
+            "echo",
+            module.as_ref(),
+            "echo",
+            &crate::util::args::ParsedArgs::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.render(crate::output::RenderMode::Text), "ok");
         let calls = log.lock().unwrap();
         assert_eq!(
@@ -238,7 +245,7 @@ mod tests {
             async fn execute(
                 &self,
                 _a: &str,
-                _args: &[String],
+                _args: &crate::util::args::ParsedArgs,
                 _ctx: &RequestContext,
             ) -> Result<Output> {
                 Err(AgentError::Other("boom".into()))
@@ -246,8 +253,15 @@ mod tests {
         }
 
         let module: Box<dyn Executor> = Box::new(FailModule);
-        let result =
-            run_with_middleware(&stack, &test_ctx(), "fail", module.as_ref(), "fail", &[]).await;
+        let result = run_with_middleware(
+            &stack,
+            &test_ctx(),
+            "fail",
+            module.as_ref(),
+            "fail",
+            &crate::util::args::ParsedArgs::default(),
+        )
+        .await;
         assert!(result.is_err());
         let calls = log.lock().unwrap();
         assert_eq!(calls.as_slice(), &["before:fail:fail", "on_error", "after"]);

@@ -20,7 +20,6 @@ use crate::error::{AgentError, Result};
 use crate::modules::bookmark::local as bookmark_local;
 use crate::modules::memory;
 use crate::modules::note::local as note_local;
-use crate::modules::parse_simple_args;
 use crate::modules::timeline::parse_source_list;
 use crate::modules::todo::local as todo_local;
 use crate::modules::{Executor, calendar, email, rss_items};
@@ -184,7 +183,7 @@ impl Executor for SearchModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
         // search has only one action; the default positional arg carries
@@ -200,8 +199,13 @@ impl Executor for SearchModule {
 /// This is the only function in the search module that touches `Output`;
 /// service methods are output-free and directly testable via
 /// [`testkit::MockSearchBackend`].
-async fn dispatch(backend: &dyn SearchBackend, action: &str, args: &[String]) -> Result<Output> {
-    let (flags, positional) = parse_simple_args(args);
+async fn dispatch(
+    backend: &dyn SearchBackend,
+    action: &str,
+    args: &crate::util::args::ParsedArgs,
+) -> Result<Output> {
+    let positional = args.positional();
+    let flags = args.flags();
     let json_mode = crate::util::json_mode::is_json();
 
     match action {
@@ -324,6 +328,12 @@ fn render_search(outcome: &SearchOutcome, q: &SearchQuery, json_mode: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build ParsedArgs from argv for a test, mirroring what the dispatcher
+    /// would hand xecute.
+    fn parsed(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &[])
+    }
 
     /// Build a ConfigSearchBackend with an empty config; memory is registered
     /// unconditionally (single-instance, see K004) so the registry is
@@ -463,11 +473,7 @@ mod tests {
         let out = dispatch(
             &mock,
             "query",
-            &[
-                "rust cli".to_string(),
-                "--module".to_string(),
-                "note,todo".to_string(),
-            ],
+            &parsed(&["rust cli", "--module", "note,todo"]),
         )
         .await
         .unwrap();
@@ -487,42 +493,32 @@ mod tests {
     #[tokio::test]
     async fn dispatch_query_requires_query_string() {
         let mock = MockSearchBackend::default();
-        let err = dispatch(&mock, "query", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "query", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 
     #[tokio::test]
     async fn dispatch_query_invalid_limit_errors() {
         let mock = MockSearchBackend::default();
-        let err = dispatch(
-            &mock,
-            "query",
-            &["x".to_string(), "--limit".to_string(), "-1".to_string()],
-        )
-        .await
-        .unwrap_err();
+        let err = dispatch(&mock, "query", &parsed(&["x", "--limit", "-1"]))
+            .await
+            .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 
     #[tokio::test]
     async fn dispatch_query_invalid_module_errors() {
         let mock = MockSearchBackend::default();
-        let err = dispatch(
-            &mock,
-            "query",
-            &["x".to_string(), "--module".to_string(), "bogus".to_string()],
-        )
-        .await
-        .unwrap_err();
+        let err = dispatch(&mock, "query", &parsed(&["x", "--module", "bogus"]))
+            .await
+            .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 
     #[tokio::test]
     async fn dispatch_unknown_action_errors() {
         let mock = MockSearchBackend::default();
-        let err = dispatch(&mock, "bogus", &["x".to_string()])
-            .await
-            .unwrap_err();
+        let err = dispatch(&mock, "bogus", &parsed(&["x"])).await.unwrap_err();
         assert_eq!(err.type_name(), "UnknownAction");
     }
 }

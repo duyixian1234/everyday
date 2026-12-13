@@ -7,7 +7,11 @@
 //! `action_help` helpers (which rebuilt the whole `ModuleRegistry` just for help).
 //! See [F007](../docs/adr/F007-clap-subcommand-tree.md).
 
+use std::collections::HashMap;
+
 use clap::{Arg, ArgAction, ArgMatches, Command};
+
+use crate::util::args::ParsedArgs;
 
 use crate::modules::{ActionArgSpec, ArgKind, ArgSpec, ModuleArgSpec, ModuleRegistry, Positional};
 
@@ -160,66 +164,60 @@ pub(crate) fn build_root_command(registry: &ModuleRegistry) -> Command {
     cmd
 }
 
-/// Reconstruct an action's `ArgMatches` into the `Vec<String>` shape that the
-/// old `parse_simple_args` consumed (`--key value` / `--key=value` / boolean
-/// `--key` / positional args verbatim), so modules keep using `parse_simple_args`
-/// with minimal change surface.
-/// See [R005](../docs/adr/R005-parse-simple-args.md).
+/// Read an action's `ArgMatches` into a [`ParsedArgs`], using the same
+/// [`ActionArgSpec`] that built the clap tree.
 ///
-/// Key: each flag is read with exactly the `ArgKind` declared in `ActionArgSpec`,
+/// Key: each flag is read with exactly the `ArgKind` declared in the spec,
 /// avoiding a clap downcast panic from a mismatched `get_one`/`get_many` type
 /// (e.g. reading a bool flag as `String`, or vice versa).
 ///
-/// - value flag:    `--name value`
-/// - repeatable flag: `--name v1 --name v2`
-/// - boolean switch:  `--name`
-/// - positional (`args` id): pushed verbatim, no `--` prefix
+/// This replaces `matches_to_args`, which flattened the parsed result back into
+/// a `Vec<String>` for the module to re-parse — a lossy round-trip (booleans
+/// became the string `"true"`, hyphen-leading values needed an `--k=v` escape).
+/// See [F007](../docs/adr/F007-clap-subcommand-tree.md).
 ///
-/// Global `--json` / `--account` are NOT reconstructed here (`json` goes through
-/// the thread-local flag; `account` is injected by `main.rs`).
-pub(crate) fn matches_to_args(m: &ArgMatches, spec: &ActionArgSpec) -> Vec<String> {
-    let mut out = Vec::new();
-    // Positionals exist only when the action declared them; reading "args"
-    // otherwise would panic.
-    if !matches!(spec.positional, Positional::None)
-        && let Some(vals) = m.get_many::<String>("positional")
-    {
-        for v in vals {
-            out.push(v.clone());
-        }
-    }
-    // Reconstruct each flag by its declared kind, matching clap's type exactly.
+/// Global `--json` is not read here (it goes through the thread-local flag);
+/// `--account` is injected by `main.rs`.
+pub(crate) fn matches_to_parsed_args(m: &ArgMatches, spec: &ActionArgSpec) -> ParsedArgs {
+    let mut flags = HashMap::new();
+    let mut multi = Vec::new();
+
     for a in spec.args {
         match a.kind {
             ArgKind::Bool => {
                 if m.get_flag(a.name) {
-                    out.push(format!("--{}", a.name));
+                    flags.insert(a.name.to_string(), "true".to_string());
                 }
             }
             ArgKind::Value => {
                 if let Some(v) = m.get_one::<String>(a.name) {
-                    // `parse_simple_args` treats any `--`-prefixed token as a
-                    // flag, so a hyphen-leading value (e.g. `--args "--release"`)
-                    // would collapse to "true". The `=` form round-trips it.
-                    if a.allow_hyphen_values {
-                        out.push(format!("--{}={v}", a.name));
-                    } else {
-                        out.push(format!("--{}", a.name));
-                        out.push(v.clone());
-                    }
+                    flags.insert(a.name.to_string(), v.clone());
                 }
             }
             ArgKind::Multi => {
                 if let Some(vals) = m.get_many::<String>(a.name) {
                     for v in vals {
-                        out.push(format!("--{}", a.name));
-                        out.push(v.clone());
+                        multi.push((a.name.to_string(), v.clone()));
+                        // The last occurrence also lands in `flags`, matching
+                        // `parse_simple_args` for a repeated single-value flag.
+                        flags.insert(a.name.to_string(), v.clone());
                     }
                 }
             }
         }
     }
-    out
+
+    // Positionals exist only when the action declared them; reading "positional"
+    // otherwise would panic.
+    let positional: Vec<String> = if matches!(spec.positional, Positional::None) {
+        Vec::new()
+    } else {
+        m.get_many::<String>("positional")
+            .map(|vals| vals.cloned().collect())
+            .unwrap_or_default()
+    };
+
+    ParsedArgs::from_parts(flags, multi, positional)
 }
 
 #[cfg(test)]
@@ -403,8 +401,9 @@ mod tests {
             add.get_one::<String>("capture-output").map(String::as_str),
             Some("true")
         );
-        // The reconstructed module arg vector must round-trip the hyphen-
-        // leading `--args` value via `--args=...` (see matches_to_args).
+        // The hyphen-leading `--args` value survives as a *value*, with no
+        // escaping needed: `ParsedArgs` carries it directly instead of
+        // re-entering argv.
         let spec = registry
             .get("task")
             .unwrap()
@@ -413,10 +412,14 @@ mod tests {
             .iter()
             .find(|a| a.name == "add")
             .unwrap();
-        let args = matches_to_args(add, spec);
-        assert!(
-            args.iter().any(|a| a == "--args=--release --jobs 4"),
-            "reconstructed args missing `--args=...` form: {args:?}"
+        let parsed = matches_to_parsed_args(add, spec);
+        assert_eq!(
+            parsed.get_str("args"),
+            Some("--release --jobs 4"),
+            "a hyphen-leading value must reach the module verbatim"
         );
+        assert_eq!(parsed.get_str("command"), Some("cargo"));
+        assert_eq!(parsed.get_str("capture-output"), Some("true"));
+        assert_eq!(parsed.positional_first().map(String::as_str), Some("build"));
     }
 }

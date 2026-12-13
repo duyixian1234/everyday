@@ -41,11 +41,19 @@ pub trait Executor: Send + Sync {
     /// Execute the given action.
     ///
     /// - `action`: the action name (e.g. `list`, `send`, `status`)
-    /// - `args`: the remaining command-line arguments (parsed by the module)
+    /// - `args`: the already-parsed arguments for that action. Both front-ends
+    ///   produce this type — the CLI from clap's `ArgMatches` (via the same
+    ///   `ActionArgSpec` that built the tree) and MCP from its JSON arguments —
+    ///   so a module cannot tell which one called it.
     /// - `ctx`: the per-request context (request id / deadline / caller), passed
     ///   explicitly since v0.12 — see
     ///   [F013](../../docs/adr/F013-request-context-explicit-parameter.md)
-    async fn execute(&self, action: &str, args: &[String], ctx: &RequestContext) -> Result<Output>;
+    async fn execute(
+        &self,
+        action: &str,
+        args: &crate::util::args::ParsedArgs,
+        ctx: &RequestContext,
+    ) -> Result<Output>;
 
     // ---- Lifecycle hooks (P3, [F012](../../docs/adr/F012-architecture-deepening-phase.md)) ----
     //
@@ -490,11 +498,6 @@ pub mod task;
 pub mod timeline;
 pub mod todo;
 
-/// Generic simple-argument parser, re-exported from [`crate::util::args`]
-/// for backward compatibility with existing callers
-/// (`crate::modules::parse_simple_args`).
-pub use crate::util::args::parse_simple_args;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,7 +518,7 @@ mod tests {
         async fn execute(
             &self,
             _a: &str,
-            _args: &[String],
+            _args: &crate::util::args::ParsedArgs,
             _ctx: &RequestContext,
         ) -> Result<Output> {
             Ok(Output::text("ok"))
@@ -526,7 +529,10 @@ mod tests {
     async fn trait_object_dispatch_works() {
         let m: Box<dyn Executor> = Box::new(DummyModule);
         let ctx = RequestContext::cli("test-req".into());
-        let out = m.execute("anything", &[], &ctx).await.unwrap();
+        let out = m
+            .execute("anything", &crate::util::args::ParsedArgs::default(), &ctx)
+            .await
+            .unwrap();
         assert_eq!(out.render(crate::output::RenderMode::Text), "ok");
     }
 
@@ -550,7 +556,7 @@ mod tests {
         async fn execute(
             &self,
             _a: &str,
-            _args: &[String],
+            _args: &crate::util::args::ParsedArgs,
             _ctx: &RequestContext,
         ) -> Result<Output> {
             Ok(Output::text("ok"))

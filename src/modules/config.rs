@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use crate::config::{Config, ConfigEditor};
 use crate::error::{AgentError, Result};
-use crate::modules::{Executor, parse_simple_args};
+use crate::modules::Executor;
 use crate::output::{Output, RenderMode};
 
 /// config module: has no config dependency (reads/writes the file directly), so construction needs no Arc<Config>.
@@ -65,7 +65,7 @@ impl Executor for ConfigModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
         // config needs RenderMode to choose the `list` output format (TOML text / JSON).
@@ -75,13 +75,16 @@ impl Executor for ConfigModule {
         } else {
             RenderMode::Text
         };
-        let (_flags, positional) = parse_simple_args(args);
-        run_config(action, &positional, mode).await
+        run_config(action, args, mode).await
     }
 }
 
 /// Same semantics as the original main.rs::run_config; called by Executor::execute.
-pub(crate) async fn run_config(action: &str, args: &[String], mode: RenderMode) -> Result<Output> {
+pub(crate) async fn run_config(
+    action: &str,
+    args: &crate::util::args::ParsedArgs,
+    mode: RenderMode,
+) -> Result<Output> {
     let action = if action.is_empty() { "list" } else { action };
     match action {
         "path" => {
@@ -109,7 +112,7 @@ pub(crate) async fn run_config(action: &str, args: &[String], mode: RenderMode) 
             }
         }
         "get" => {
-            let path = args.first().ok_or_else(|| {
+            let path = args.positional_first().ok_or_else(|| {
                 AgentError::InvalidArgument("usage: everyday config get <dotted.path>".into())
             })?;
             let cfg_path = Config::config_path()?;
@@ -125,12 +128,12 @@ pub(crate) async fn run_config(action: &str, args: &[String], mode: RenderMode) 
         }
         "set" => {
             let (path, value) = (
-                args.first().ok_or_else(|| {
+                args.positional_first().ok_or_else(|| {
                     AgentError::InvalidArgument(
                         "usage: everyday config set <dotted.path> <value>".into(),
                     )
                 })?,
-                args.get(1).ok_or_else(|| {
+                args.positional().get(1).ok_or_else(|| {
                     AgentError::InvalidArgument(
                         "usage: everyday config set <dotted.path> <value>".into(),
                     )

@@ -7,12 +7,14 @@
 //! is derived, the MCP surface can never drift from the CLI. See
 //! [F014](../../../docs/adr/F014-mcp-module.md) and `CONTEXT.md` §MCP.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::error::{AgentError, Result};
 use crate::modules::{ActionArgSpec, ArgKind, ModuleRegistry, Positional};
 use crate::output::RenderMode;
 use crate::shared::request_context::RequestContext;
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::util::args::ParsedArgs;
 
 /// One projected MCP tool definition.
 #[derive(Debug, Clone, PartialEq)]
@@ -242,21 +244,29 @@ impl ToolRegistry {
 }
 
 /// Convert MCP JSON arguments into the CLI's `Vec<String>` form, driven by the
-/// action's arg spec (so the shape matches `module_arg_spec()` exactly).
+/// Read a tool call's JSON arguments into a [`ParsedArgs`], using the same
+/// `ActionArgSpec` the tool schema was projected from.
 ///
-/// - `account` → `--account <v>` (global flag semantics)
-/// - `ArgKind::Value` → `--name <v>`
-/// - `ArgKind::Bool`  → `--name` when true
-/// - `ArgKind::Multi` → `--name <v>` per array element
-/// - positional slot → appended verbatim
+/// This is the JSON twin of `cli::matches_to_parsed_args`: both read one spec
+/// and produce one type, so a module cannot tell which front-end called it.
+/// Before this they were two separate argv encoders, and only the clap one
+/// honoured `allow_hyphen_values` — an MCP call passing `--args "--release"`
+/// produced a value that the module's parser then re-read as a flag.
+///
+/// - `account` → flag `account` (global flag semantics)
+/// - `ArgKind::Value` → flag value
+/// - `ArgKind::Bool`  → flag `true` when true
+/// - `ArgKind::Multi` → one `multi` entry per array element
+/// - positional slot (`args`) → positional, verbatim
 fn args_from_json(
     spec: &ActionArgSpec,
     args: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Vec<String>> {
-    let mut out = Vec::new();
+) -> Result<ParsedArgs> {
+    let mut flags = HashMap::new();
+    let mut multi: Vec<(String, String)> = Vec::new();
+
     if let Some(acc) = args.get("account").and_then(|v| v.as_str()) {
-        out.push("--account".to_string());
-        out.push(acc.to_string());
+        flags.insert("account".to_string(), acc.to_string());
     }
     for a in spec.args {
         let Some(val) = args.get(a.name) else {
@@ -265,40 +275,41 @@ fn args_from_json(
         match a.kind {
             ArgKind::Value => {
                 if let Some(s) = val.as_str() {
-                    out.push(format!("--{}", a.name));
-                    out.push(s.to_string());
+                    flags.insert(a.name.to_string(), s.to_string());
                 }
             }
             ArgKind::Bool => {
                 if val.as_bool() == Some(true) {
-                    out.push(format!("--{}", a.name));
+                    flags.insert(a.name.to_string(), "true".to_string());
                 }
             }
             ArgKind::Multi => {
                 if let Some(arr) = val.as_array() {
                     for item in arr {
                         if let Some(s) = item.as_str() {
-                            out.push(format!("--{}", a.name));
-                            out.push(s.to_string());
+                            multi.push((a.name.to_string(), s.to_string()));
+                            flags.insert(a.name.to_string(), s.to_string());
                         }
                     }
                 }
             }
         }
     }
-    match spec.positional {
-        Positional::None => {}
-        _ => {
-            if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        out.push(s.to_string());
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+
+    let positional: Vec<String> = match spec.positional {
+        Positional::None => Vec::new(),
+        _ => args
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+
+    Ok(ParsedArgs::from_parts(flags, multi, positional))
 }
 
 #[cfg(test)]
@@ -448,22 +459,25 @@ mod tests {
     #[test]
     fn args_positional_and_account() {
         let spec = config_get_spec();
-        let out = args_from_json(spec, &args(json!({"args": ["default_account.mail"]}))).unwrap();
-        assert_eq!(out, vec!["default_account.mail"]);
-        let out = args_from_json(spec, &args(json!({"account": "work", "args": ["a.b"]}))).unwrap();
-        assert_eq!(out, vec!["--account", "work", "a.b"]);
-    }
 
+        let out = args_from_json(spec, &args(json!({"args": ["default_account.mail"]}))).unwrap();
+        assert_eq!(out.positional(), ["default_account.mail"]);
+
+        let out = args_from_json(spec, &args(json!({"account": "work", "args": ["a.b"]}))).unwrap();
+        assert_eq!(out.get_str("account"), Some("work"));
+        assert_eq!(out.positional(), ["a.b"]);
+    }
     #[test]
     fn args_boolean_flag_only_when_true() {
         let spec = mail_list_spec();
-        let out = args_from_json(spec, &args(json!({"unread": true}))).unwrap();
-        assert!(out.iter().any(|a| a == "--unread"));
-        assert!(!out.iter().any(|a| a == "--unread=false"));
-        let out = args_from_json(spec, &args(json!({"unread": false}))).unwrap();
-        assert!(!out.iter().any(|a| a == "--unread"));
-    }
 
+        let out = args_from_json(spec, &args(json!({"unread": true}))).unwrap();
+        assert!(out.has("unread"));
+        assert_eq!(out.get_str("unread"), Some("true"));
+
+        let out = args_from_json(spec, &args(json!({"unread": false}))).unwrap();
+        assert!(!out.has("unread"));
+    }
     #[test]
     fn args_multi_flag_repeats() {
         static ARGS: &[crate::modules::ArgSpec] = &[crate::modules::ArgSpec {
@@ -481,13 +495,9 @@ mod tests {
         };
         let out = args_from_json(&synthetic, &args(json!({"tag": ["a", "b"]}))).unwrap();
         assert_eq!(
-            out,
-            vec![
-                "--tag".to_string(),
-                "a".into(),
-                "--tag".to_string(),
-                "b".into()
-            ]
+            out.multi("tag").collect::<Vec<_>>(),
+            vec!["a", "b"],
+            "each array element becomes one multi entry"
         );
     }
 

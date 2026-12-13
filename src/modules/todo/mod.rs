@@ -18,15 +18,14 @@ pub mod local;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 use crate::config::TodoModuleConfig;
 use crate::error::{AgentError, Result};
+use crate::modules::Executor;
 use crate::modules::todo::backend::{
     STATUS_DONE, STATUS_IN_PROGRESS, TodoAdded, TodoDeleted, TodoItem, TodoStatusSet,
 };
 use crate::modules::todo::local::LocalTodoBackend;
-use crate::modules::{Executor, parse_simple_args};
 use crate::output::Output;
 
 /// Detect the current render mode. The JSON global flag is decided uniformly by the
@@ -104,15 +103,15 @@ impl Executor for TodoModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
+        let flags = args.flags();
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
         let backend = LocalTodoBackend::new(account.clone());
-        dispatch(&backend, action, &flags, &positional).await
+        dispatch(&backend, action, args).await
     }
 
     /// P3 health: local-only since v0.13.0 — no credentials to check.
@@ -127,9 +126,10 @@ impl Executor for TodoModule {
 pub(crate) async fn dispatch(
     backend: &LocalTodoBackend,
     action: &str,
-    flags: &HashMap<String, String>,
-    positional: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
+    let positional = args.positional();
+    let flags = args.flags();
     match action {
         "list" => {
             let all = flags.contains_key("all");
@@ -248,6 +248,15 @@ fn render_delete(r: TodoDeleted) -> Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    /// Build `ParsedArgs` from a flags map + positional list for a test.
+    fn parsed_from(
+        flags: &std::collections::HashMap<String, String>,
+        positional: &[String],
+    ) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_parts(flags.clone(), Vec::new(), positional.to_vec())
+    }
     use crate::util::json_mode;
 
     fn sample_item() -> TodoItem {
@@ -284,7 +293,9 @@ mod tests {
         let mut flags = HashMap::new();
         flags.insert("all".into(), String::new());
 
-        let out = dispatch(&backend, "list", &flags, &[]).await.unwrap();
+        let out = dispatch(&backend, "list", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["id", "title", "status", "due", "priority"]);

@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::error::{AgentError, Result};
-use crate::modules::{Executor, parse_simple_args};
+use crate::modules::Executor;
 use crate::output::Output;
 
 // ============ core types ============
@@ -267,7 +267,7 @@ impl Executor for TimelineModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
         let backend = for_config(&self.config);
@@ -335,8 +335,12 @@ pub fn for_config(config: &Arc<Config>) -> Box<dyn TimelineBackend> {
 /// This is the only function in the timeline module that touches `Output` for
 /// actions; service methods are output-free and directly testable via
 /// [`testkit::MockTimelineBackend`].
-async fn dispatch(backend: &dyn TimelineBackend, action: &str, args: &[String]) -> Result<Output> {
-    let (flags, _positional) = parse_simple_args(args);
+async fn dispatch(
+    backend: &dyn TimelineBackend,
+    action: &str,
+    args: &crate::util::args::ParsedArgs,
+) -> Result<Output> {
+    let flags = args.flags();
     let json_mode = crate::util::json_mode::is_json();
 
     match action {
@@ -607,6 +611,12 @@ fn resolve_preset(preset: &str) -> Result<(NaiveDate, NaiveDate)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build ParsedArgs from argv for a test, mirroring what the dispatcher
+    /// would hand xecute.
+    fn parsed(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &[])
+    }
     use chrono::Utc;
     use serde_json::json;
 
@@ -872,7 +882,7 @@ mod tests {
             rows: vec![event_row("todo", "买咖啡")],
             ..Default::default()
         };
-        let out = dispatch(&mock, "today", &["--limit".to_string(), "5".to_string()])
+        let out = dispatch(&mock, "today", &parsed(&["--limit", "5"]))
             .await
             .unwrap();
         assert_eq!(*mock.last_limit.lock().unwrap(), Some(5));
@@ -887,7 +897,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_query_empty_returns_no_events() {
         let mock = MockTimelineBackend::default();
-        let out = dispatch(&mock, "today", &[]).await.unwrap();
+        let out = dispatch(&mock, "today", &parsed(&[])).await.unwrap();
         if let Output::Text(s) = out {
             assert!(s.contains("no events"));
         } else {
@@ -902,7 +912,7 @@ mod tests {
             ..Default::default()
         };
         crate::util::json_mode::set_json_mode(true);
-        let out = dispatch(&mock, "today", &[]).await.unwrap();
+        let out = dispatch(&mock, "today", &parsed(&[])).await.unwrap();
         crate::util::json_mode::set_json_mode(false);
         if let Output::Json(v) = out {
             assert_eq!(v[0]["title"], "Rust 1.95");
@@ -917,12 +927,7 @@ mod tests {
         let out = dispatch(
             &mock,
             "sync",
-            &[
-                "--source".to_string(),
-                "mail,cal".to_string(),
-                "--since".to_string(),
-                "2026-01-01".to_string(),
-            ],
+            &parsed(&["--source", "mail,cal", "--since", "2026-01-01"]),
         )
         .await
         .unwrap();
@@ -935,7 +940,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_query_with_sync_flag_calls_sync_first() {
         let mock = MockTimelineBackend::default();
-        dispatch(&mock, "today", &["--sync".to_string()])
+        dispatch(&mock, "today", &parsed(&["--sync"]))
             .await
             .unwrap();
         let (sources, since_given) = mock.last_sync.lock().unwrap().clone().unwrap();
@@ -946,7 +951,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_invalid_limit_errors() {
         let mock = MockTimelineBackend::default();
-        let err = dispatch(&mock, "today", &["--limit".to_string(), "-1".to_string()])
+        let err = dispatch(&mock, "today", &parsed(&["--limit", "-1"]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
@@ -955,7 +960,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_unknown_action_errors() {
         let mock = MockTimelineBackend::default();
-        let err = dispatch(&mock, "bogus", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "bogus", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "UnknownAction");
     }
 }

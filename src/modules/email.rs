@@ -21,8 +21,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::config::{Config, MailAccount, MailModuleConfig};
 use crate::error::{AgentError, Result};
+use crate::modules::Executor;
 use crate::modules::imap_utf7::decode_imap_utf7;
-use crate::modules::{Executor, parse_simple_args};
 use crate::modules::{email_cache, email_pool};
 use crate::output::{Output, TypedValue};
 use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
@@ -121,10 +121,10 @@ impl Executor for EmailModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
+        let flags = args.flags();
         let account = self
             .config
             .resolve_account(flags.get("account").map(|s| s.as_str()))?;
@@ -134,7 +134,7 @@ impl Executor for EmailModule {
         // parses CLI args and calls service methods. Tests inject a
         // `MockMailBackend` and drive `dispatch` directly — no IMAP/SMTP.
         let backend = for_account(account)?;
-        dispatch(backend.as_ref(), action, &flags, &positional).await
+        dispatch(backend.as_ref(), action, args).await
     }
 
     /// P3 health: cache DB openable + default account's keyring credential
@@ -374,9 +374,10 @@ pub fn for_account(account: &MailAccount) -> Result<Box<dyn MailBackend>> {
 async fn dispatch(
     backend: &dyn MailBackend,
     action: &str,
-    flags: &HashMap<String, String>,
-    positional: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
+    let flags = args.flags();
+    let positional = args.positional();
     match action {
         "folders" => {
             let folders = backend.folders().await?;
@@ -2060,6 +2061,14 @@ mod mail_search_tests {
 mod tests {
     use super::*;
 
+    /// Build `ParsedArgs` from a flags map + positional list for a test.
+    fn parsed_from(
+        flags: &std::collections::HashMap<String, String>,
+        positional: &[String],
+    ) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_parts(flags.clone(), Vec::new(), positional.to_vec())
+    }
+
     // ---- P1 service layer (F012) ----
 
     /// In-memory backend driving `dispatch` and service calls without IMAP/SMTP
@@ -2124,7 +2133,9 @@ mod tests {
         };
         let mut flags = HashMap::new();
         flags.insert("unread".into(), String::new());
-        let out = dispatch(&mock, "list", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "list", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::TypedRecords { headers, rows } => {
                 assert_eq!(
@@ -2150,7 +2161,9 @@ mod tests {
         flags.insert("cached".into(), "".into());
 
         // `--cached` → `search_cached` → typed records (uid/unread), like `list`.
-        let out = dispatch(&mock, "search", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "search", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::TypedRecords { headers, rows } => {
                 assert_eq!(
@@ -2174,7 +2187,9 @@ mod tests {
         flags.insert("query".into(), "rust".into());
 
         // Default `mail search` (no --cached) → IMAP path → plain-string Records.
-        let out = dispatch(&mock, "search", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "search", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["uid", "folder", "date", "from", "subject"]);
@@ -2204,7 +2219,9 @@ mod tests {
             ],
             ..Default::default()
         };
-        let out = dispatch(&mock, "gc", &HashMap::new(), &[]).await.unwrap();
+        let out = dispatch(&mock, "gc", &parsed_from(&HashMap::new(), &[]))
+            .await
+            .unwrap();
         match out {
             Output::TypedRecords { headers, rows } => {
                 assert_eq!(headers, vec!["folder", "status", "detail"]);
@@ -2245,14 +2262,16 @@ mod tests {
     async fn dispatch_read_parses_uid_and_renders_field_value() {
         let mock = MockMailBackend::default();
         // uid parsing happens in dispatch, before the backend is called.
-        let err = dispatch(&mock, "read", &HashMap::new(), &[])
+        let err = dispatch(&mock, "read", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
         // uid as --id flag reaches the backend (mock errors cleanly).
         let mut flags = HashMap::new();
         flags.insert("id".into(), "7".into());
-        let err = dispatch(&mock, "read", &flags, &[]).await.unwrap_err();
+        let err = dispatch(&mock, "read", &parsed_from(&flags, &[]))
+            .await
+            .unwrap_err();
         assert_eq!(err.type_name(), "Other");
     }
 

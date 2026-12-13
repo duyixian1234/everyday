@@ -27,7 +27,6 @@ use crate::error::{AgentError, Result};
 use crate::modules::calendar;
 use crate::modules::email;
 use crate::modules::{Executor, ModuleArgSpec, Output};
-use crate::util::args::parse_simple_args;
 
 /// Credential strategy for a (module, account) pair.
 ///
@@ -777,8 +776,12 @@ async fn verify_webdav_remote(url: &str, username: &str, secret: &str) -> Result
 /// This is the only function in the auth module that touches `Output` for
 /// actions; service methods are output-free and directly testable via
 /// [`testkit::MockAuthBackend`].
-async fn dispatch(backend: &dyn AuthBackend, action: &str, args: &[String]) -> Result<Output> {
-    let (flags, _positional) = parse_simple_args(args);
+async fn dispatch(
+    backend: &dyn AuthBackend,
+    action: &str,
+    args: &crate::util::args::ParsedArgs,
+) -> Result<Output> {
+    let flags = args.flags();
     let module_opt = flags.get("module").cloned();
     match action {
         "list" => {
@@ -901,7 +904,7 @@ impl Executor for AuthModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
         let backend = for_config(&self.config);
@@ -912,6 +915,12 @@ impl Executor for AuthModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build ParsedArgs from argv for a test, mirroring what the dispatcher
+    /// would hand xecute.
+    fn parsed(argv: &[&str]) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_argv(argv, &[])
+    }
     use std::sync::Arc;
 
     use crate::config::{Config, MailAccount};
@@ -1228,16 +1237,16 @@ username = "wd@example.com"
         let out = dispatch(
             &mock,
             "login",
-            &[
-                "--module".to_string(),
-                "mail".to_string(),
-                "--account".to_string(),
-                "m1".to_string(),
-                "--password".to_string(),
-                "hunter2".to_string(),
-                "--verify".to_string(),
-                "true".to_string(),
-            ],
+            &parsed(&[
+                "--module",
+                "mail",
+                "--account",
+                "m1",
+                "--password",
+                "hunter2",
+                "--verify",
+                "true",
+            ]),
         )
         .await
         .unwrap();
@@ -1262,12 +1271,7 @@ username = "wd@example.com"
         let out = dispatch(
             &mock,
             "verify",
-            &[
-                "--module".to_string(),
-                "note".to_string(),
-                "--account".to_string(),
-                "local1".to_string(),
-            ],
+            &parsed(&["--module", "note", "--account", "local1"]),
         )
         .await
         .unwrap();
@@ -1289,7 +1293,7 @@ username = "wd@example.com"
             ..Default::default()
         };
         crate::util::json_mode::set_json_mode(true);
-        let out = dispatch(&mock, "list", &[]).await.unwrap();
+        let out = dispatch(&mock, "list", &parsed(&[])).await.unwrap();
         crate::util::json_mode::set_json_mode(false);
         if let Output::Json(v) = out {
             assert_eq!(v[0]["module"], "note");
@@ -1302,14 +1306,14 @@ username = "wd@example.com"
     #[tokio::test]
     async fn dispatch_login_requires_module() {
         let mock = MockAuthBackend::default();
-        let err = dispatch(&mock, "login", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "login", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 
     #[tokio::test]
     async fn dispatch_unknown_action_errors() {
         let mock = MockAuthBackend::default();
-        let err = dispatch(&mock, "bogus", &[]).await.unwrap_err();
+        let err = dispatch(&mock, "bogus", &parsed(&[])).await.unwrap_err();
         assert_eq!(err.type_name(), "UnknownAction");
     }
 

@@ -141,7 +141,7 @@ impl Executor for McpModule {
     async fn execute(
         &self,
         action: &str,
-        _args: &[String],
+        _args: &crate::util::args::ParsedArgs,
         _ctx: &RequestContext,
     ) -> Result<Output> {
         match action {

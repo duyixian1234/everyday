@@ -22,10 +22,11 @@ use std::sync::Arc;
 
 use clap::ArgMatches;
 
-use crate::cli::{build_root_command, matches_to_args};
+use crate::cli::{build_root_command, matches_to_parsed_args};
 use crate::config::Config;
 use crate::modules::ModuleRegistry;
 use crate::output::{Output, RenderMode, finalize, mode_from_json_flag, render_error};
+use crate::util::args::ParsedArgs;
 
 #[tokio::main]
 async fn main() {
@@ -147,9 +148,8 @@ async fn run(matches: ArgMatches, mode: RenderMode) -> (i32, String) {
         }
     };
 
-    // Reconstruct the action's `ArgMatches` into the `Vec<String>` the module
-    // expects (type-safe, no panic), then inject the global `--account`
-    // (handled here to avoid `matches_to_args` regenerating it).
+    // Read the action's `ArgMatches` into `ParsedArgs` using the same spec that
+    // built the clap tree, then inject the global `--account`.
     let spec = module.module_arg_spec();
 
     // Resolve the action. For single-action modules the action may be
@@ -164,13 +164,12 @@ async fn run(matches: ArgMatches, mode: RenderMode) -> (i32, String) {
         ),
     };
     let action_spec = spec.actions.iter().find(|a| a.name == action_name);
-    let mut args: Vec<String> = match action_spec {
-        Some(a) => matches_to_args(action_matches, a),
-        None => Vec::new(),
+    let mut args = match action_spec {
+        Some(a) => matches_to_parsed_args(action_matches, a),
+        None => ParsedArgs::default(),
     };
     if let Some(acc) = matches.get_one::<String>("account") {
-        args.push("--account".to_string());
-        args.push(acc.clone());
+        args.set_flag("account", acc.clone());
     }
 
     // Middleware stack (P5): default = LoggingMiddleware. Dispatch goes through

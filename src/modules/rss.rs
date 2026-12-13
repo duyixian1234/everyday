@@ -12,7 +12,6 @@
 //!   a single feed failure is non-fatal (best-effort), consistent with the calendar module's
 //!   per-calendar failure degradation.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,8 +20,8 @@ use futures::future::join_all;
 
 use crate::config::{Config, RssFeed, RssModuleConfig};
 use crate::error::{AgentError, Result};
+use crate::modules::Executor;
 use crate::modules::rss_items;
-use crate::modules::{Executor, parse_simple_args};
 use crate::output::Output;
 
 /// Display row for a single aggregated entry, plus its sort key.
@@ -296,15 +295,14 @@ impl Executor for RssModule {
     async fn execute(
         &self,
         action: &str,
-        args: &[String],
+        args: &crate::util::args::ParsedArgs,
         _ctx: &crate::shared::request_context::RequestContext,
     ) -> Result<Output> {
-        let (flags, positional) = parse_simple_args(args);
         // DI seam (P1, [F012](../../docs/adr/F012-architecture-deepening-phase.md)):
         // the backend owns config-file reads/writes + network; `dispatch` only maps
         // CLI args → service calls → Output. Tests inject a `MockRssBackend`.
         let backend = RealRssBackend::new(self.config.clone());
-        dispatch(&backend, action, &flags, &positional).await
+        dispatch(&backend, action, args).await
     }
 
     /// P3 health: the feeds config is loadable; no network probe.
@@ -448,9 +446,10 @@ impl RealRssBackend {
 async fn dispatch(
     backend: &dyn RssBackend,
     action: &str,
-    flags: &HashMap<String, String>,
-    positional: &[String],
+    args: &crate::util::args::ParsedArgs,
 ) -> Result<Output> {
+    let positional = args.positional();
+    let flags = args.flags();
     match action {
         "follow" => {
             let name = flags.get("name").ok_or_else(|| {
@@ -975,6 +974,15 @@ pub async fn fetch_for_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    /// Build `ParsedArgs` from a flags map + positional list for a test.
+    fn parsed_from(
+        flags: &std::collections::HashMap<String, String>,
+        positional: &[String],
+    ) -> crate::util::args::ParsedArgs {
+        crate::util::args::ParsedArgs::from_parts(flags.clone(), Vec::new(), positional.to_vec())
+    }
     use chrono::TimeZone;
 
     // ---- P1 service layer (F012) ----
@@ -1053,7 +1061,9 @@ mod tests {
                 category: Some("tech".into()),
             }],
         };
-        let out = dispatch(&mock, "list", &HashMap::new(), &[]).await.unwrap();
+        let out = dispatch(&mock, "list", &parsed_from(&HashMap::new(), &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 assert_eq!(headers, vec!["name", "url", "category"]);
@@ -1067,7 +1077,7 @@ mod tests {
     async fn dispatch_follow_validates_and_renders() {
         let mock = MockRssBackend::default();
         // Missing --name -> InvalidArgument before the backend is called.
-        let err = dispatch(&mock, "follow", &HashMap::new(), &[])
+        let err = dispatch(&mock, "follow", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
@@ -1076,7 +1086,9 @@ mod tests {
         let mut flags = HashMap::new();
         flags.insert("name".into(), "hn".into());
         flags.insert("url".into(), "https://hnrss.org".into());
-        let out = dispatch(&mock, "follow", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "follow", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         assert_eq!(
             out.render(crate::output::RenderMode::Text),
             "followed feed 'hn' (https://hnrss.org)"
@@ -1086,7 +1098,7 @@ mod tests {
     #[tokio::test]
     async fn dispatch_digest_renders_rows() {
         let mock = MockRssBackend::default();
-        let out = dispatch(&mock, "digest", &HashMap::new(), &[])
+        let out = dispatch(&mock, "digest", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap();
         match out {
@@ -1116,13 +1128,17 @@ mod tests {
         for since in ["24h", "7d", "2026-08-01"] {
             let mut flags = HashMap::new();
             flags.insert("since".into(), since.into());
-            let out = dispatch(&mock, "digest", &flags, &[]).await.unwrap();
+            let out = dispatch(&mock, "digest", &parsed_from(&flags, &[]))
+                .await
+                .unwrap();
             assert!(matches!(out, Output::TypedRecords { .. }));
         }
         // Invalid duration -> InvalidArgument, surfaced before the backend.
         let mut flags = HashMap::new();
         flags.insert("since".into(), "bogus".into());
-        let err = dispatch(&mock, "digest", &flags, &[]).await.unwrap_err();
+        let err = dispatch(&mock, "digest", &parsed_from(&flags, &[]))
+            .await
+            .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
     }
 
@@ -1131,7 +1147,9 @@ mod tests {
         let mock = MockRssBackend::default();
         let mut flags = HashMap::new();
         flags.insert("fresh".into(), "true".into());
-        let out = dispatch(&mock, "digest", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "digest", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         assert!(matches!(out, Output::TypedRecords { .. }));
     }
 
@@ -1139,7 +1157,7 @@ mod tests {
     async fn dispatch_fetch_requires_name_or_url() {
         let mock = MockRssBackend::default();
         // Neither --name nor <url> -> InvalidArgument.
-        let err = dispatch(&mock, "fetch", &HashMap::new(), &[])
+        let err = dispatch(&mock, "fetch", &parsed_from(&HashMap::new(), &[]))
             .await
             .unwrap_err();
         assert_eq!(err.type_name(), "InvalidArgument");
@@ -1150,7 +1168,9 @@ mod tests {
         let mock = MockRssBackend::default();
         let mut flags = HashMap::new();
         flags.insert("name".into(), "hn".into());
-        let out = dispatch(&mock, "fetch", &flags, &[]).await.unwrap();
+        let out = dispatch(&mock, "fetch", &parsed_from(&flags, &[]))
+            .await
+            .unwrap();
         match out {
             Output::Records { headers, rows } => {
                 // fetch columns unchanged: no feed, no summary.
@@ -1167,8 +1187,7 @@ mod tests {
         let out = dispatch(
             &mock,
             "fetch",
-            &HashMap::new(),
-            &["https://example.com/feed.xml".into()],
+            &parsed_from(&HashMap::new(), &["https://example.com/feed.xml".into()]),
         )
         .await
         .unwrap();
@@ -1190,8 +1209,7 @@ mod tests {
         let err = dispatch(
             &mock,
             "fetch",
-            &flags,
-            &["https://example.com/feed.xml".into()],
+            &parsed_from(&flags, &["https://example.com/feed.xml".into()]),
         )
         .await
         .unwrap_err();
