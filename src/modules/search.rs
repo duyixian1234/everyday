@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::config::Config;
 use crate::error::{AgentError, Result};
@@ -25,7 +25,7 @@ use crate::modules::timeline::parse_source_list;
 use crate::modules::todo::local as todo_local;
 use crate::modules::{Executor, calendar, email, rss_items};
 use crate::output::Output;
-use crate::search::{SearchOutcome, SearchQuery, SearchRegistry};
+use crate::search::{Hit, SearchOutcome, SearchQuery, SearchRegistry};
 use crate::util::datetime::parse_since;
 
 /// Default per-module hard cap (matches what each provider uses
@@ -240,6 +240,44 @@ async fn dispatch(backend: &dyn SearchBackend, action: &str, args: &[String]) ->
 /// `Hit`'s `Serialize` impl. Warnings, if any, are emitted as `warn!`
 /// tracing events (per [R001](../../docs/adr/R001-thread-local-json-mode.md)
 /// — `--json` keeps stderr structured; the layer renders `_warning` shapes).
+/// The columns `search` renders as text, and the JSON keys of one hit.
+///
+/// JSON is spelled from `Hit`'s own `Serialize` rather than re-listing the nine
+/// fields by hand — the two used to be maintained separately, so adding a field
+/// to `Hit` silently omitted it from `--json`.
+///
+/// One caveat keeps `ts` explicit: `Hit.ts` serialises through chrono as
+/// `...Z`, while this command has always emitted `...+00:00`. The `ts` override
+/// below preserves the existing wire format.
+fn hit_to_json(h: &Hit) -> Value {
+    let mut v = serde_json::to_value(h).unwrap_or(Value::Null);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "ts".to_string(),
+            match h.ts {
+                Some(t) => Value::String(t.to_rfc3339()),
+                None => Value::Null,
+            },
+        );
+    }
+    v
+}
+
+/// Text-mode columns, in display order.
+const HIT_COLUMNS: &[&str] = &["module", "account", "id", "title", "snippet", "ts"];
+
+/// Render a `Hit` as a text row matching [`HIT_COLUMNS`].
+fn hit_to_row(h: &Hit) -> Vec<String> {
+    vec![
+        h.module.to_string(),
+        h.account.clone().unwrap_or_default(),
+        h.id.clone(),
+        h.title.clone(),
+        h.snippet.clone(),
+        h.ts.map(|t| t.to_rfc3339()).unwrap_or_default(),
+    ]
+}
+
 fn render_search(outcome: &SearchOutcome, q: &SearchQuery, json_mode: bool) -> Result<Output> {
     // Surface warnings to stderr (both modes); in --json mode the
     // structured shape is preserved by keeping them off stdout. The layer
@@ -257,23 +295,7 @@ fn render_search(outcome: &SearchOutcome, q: &SearchQuery, json_mode: bool) -> R
     }
 
     if json_mode {
-        let arr: Vec<Value> = outcome
-            .hits
-            .iter()
-            .map(|h| {
-                json!({
-                    "module": h.module,
-                    "account": h.account,
-                    "id": h.id,
-                    "title": h.title,
-                    "snippet": h.snippet,
-                    "url": h.url,
-                    "ts": h.ts.map(|t| t.to_rfc3339()),
-                    "kind": h.kind,
-                    "stale": h.stale,
-                })
-            })
-            .collect();
+        let arr: Vec<Value> = outcome.hits.iter().map(hit_to_json).collect();
         Ok(Output::Json(Value::Array(arr)))
     } else {
         if outcome.hits.is_empty() {
@@ -281,28 +303,8 @@ fn render_search(outcome: &SearchOutcome, q: &SearchQuery, json_mode: bool) -> R
             // result behavior; see [S004](../../docs/adr/S004-execution-model.md)).
             return Ok(Output::text(format!("no hits for \"{}\"", q.raw)));
         }
-        let headers: Vec<String> = vec![
-            "module".into(),
-            "account".into(),
-            "id".into(),
-            "title".into(),
-            "snippet".into(),
-            "ts".into(),
-        ];
-        let rows: Vec<Vec<String>> = outcome
-            .hits
-            .iter()
-            .map(|h| {
-                vec![
-                    h.module.to_string(),
-                    h.account.clone().unwrap_or_default(),
-                    h.id.clone(),
-                    h.title.clone(),
-                    h.snippet.clone(),
-                    h.ts.map(|t| t.to_rfc3339()).unwrap_or_default(),
-                ]
-            })
-            .collect();
+        let headers: Vec<String> = HIT_COLUMNS.iter().map(|c| c.to_string()).collect();
+        let rows: Vec<Vec<String>> = outcome.hits.iter().map(hit_to_row).collect();
         Ok(Output::records(headers, rows))
     }
 }
