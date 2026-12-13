@@ -16,16 +16,14 @@
 //!   surface to the user).
 //! - [`RssSearchProvider`] queries this cache via GLOB on title / summary.
 
-use std::path::{Path, PathBuf};
-
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{Executor, Row};
+use sqlx::Row;
+use sqlx::sqlite::SqlitePool;
 
 use crate::config::Config;
 use crate::config::RssFeed;
-use crate::error::{AgentError, Result};
+use crate::error::Result;
 use crate::modules::rss;
 use crate::search::{Hit, HitDraft, LocalSearch, LocalSearchSpec, SearchQuery, Searchable};
 
@@ -43,44 +41,25 @@ const CREATE_RSS_ITEMS_SQL: &str = "CREATE TABLE IF NOT EXISTS rss_items (\
 const IX_RSS_ITEMS_PUB_SQL: &str = "CREATE INDEX IF NOT EXISTS ix_rss_items_pub \
     ON rss_items(published)";
 
-/// Resolve the RSS items db path: `~/.config/everyday/rss-items.db`.
-fn rss_items_db_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("rss-items.db"))
-}
-
-/// Open the RSS items db at an explicit path (creating if needed) and ensure
-/// tables exist. Used by [`open`] and by callers that point at a test db.
 /// Create the item-cache schema on an open pool.
 ///
-/// Split out of [`open_at`] so tests can build the schema on an in-memory pool.
+/// Shared by tests that build the schema on an in-memory pool without inventing
+/// a file path; production always goes through [`open`].
+#[cfg(test)]
 pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
-    pool.execute(CREATE_RSS_ITEMS_SQL).await?;
-    pool.execute(IX_RSS_ITEMS_PUB_SQL).await?;
+    use sqlx::Executor;
+    for ddl in SCHEMA {
+        pool.execute(*ddl).await?;
+    }
     Ok(())
 }
 
-pub async fn open_at(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    create_schema(&pool).await?;
-    Ok(pool)
-}
+/// Statements that build the rss-items schema.
+const SCHEMA: &[&str] = &[CREATE_RSS_ITEMS_SQL, IX_RSS_ITEMS_PUB_SQL];
 
 /// Open the default RSS items db (`~/.config/everyday/rss-items.db`).
 pub async fn open() -> Result<SqlitePool> {
-    open_at(&rss_items_db_path()?).await
+    crate::util::db::open_in_everyday_dir("rss-items.db", SCHEMA, 1).await
 }
 
 /// Insert or replace a single fetched entry. `INSERT OR REPLACE` is used
@@ -298,7 +277,7 @@ impl Searchable for RssSearchProvider {
         }
         // Cache may not exist yet (fresh user); missing db is not an error —
         // it just means no items to search.
-        let path = rss_items_db_path()?;
+        let path = crate::util::db::path_in_everyday_dir("rss-items.db")?;
         if !path.exists() {
             return Ok(Vec::new());
         }
@@ -318,8 +297,7 @@ mod tests {
     /// means no name to collide, no handle to leak, and no cleanup to forget.
     async fn tmp_pool() -> SqlitePool {
         let pool = crate::modules::local::open_memory_pool().await;
-        pool.execute(CREATE_RSS_ITEMS_SQL).await.unwrap();
-        pool.execute(IX_RSS_ITEMS_PUB_SQL).await.unwrap();
+        create_schema(&pool).await.unwrap();
         pool
     }
 

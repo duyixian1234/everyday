@@ -168,9 +168,7 @@ fn account_db_override(config: &Config, module: &str, account: &str) -> Option<S
 
 /// `dirs::config_dir()/everyday` — where memory.db and the local DBs live.
 fn data_dir() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday"))
+    crate::util::db::everyday_dir()
 }
 
 /// True when the local `config.toml` parses to a shell — no non-webdav

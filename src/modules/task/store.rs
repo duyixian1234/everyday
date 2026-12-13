@@ -6,7 +6,6 @@ use serde::Serialize;
 use sqlx::Row;
 
 use crate::error::{AgentError, Result};
-use crate::modules::local::connect;
 
 const CREATE_RUNS_SQL: &str = "CREATE TABLE IF NOT EXISTS task_runs (\
     id TEXT PRIMARY KEY,\
@@ -70,10 +69,12 @@ impl TaskStore {
 
     /// Open an explicit path (used by tests).
     pub async fn open_path(path: &Path) -> Result<Self> {
-        let pool = connect(path).await?;
-        sqlx::query(CREATE_RUNS_SQL).execute(&pool).await?;
-        sqlx::query(CREATE_RUNS_INDEX_SQL).execute(&pool).await?;
-        sqlx::query(CREATE_SCHEDULE_SQL).execute(&pool).await?;
+        let pool = crate::util::db::open_at(
+            path,
+            &[CREATE_RUNS_SQL, CREATE_RUNS_INDEX_SQL, CREATE_SCHEDULE_SQL],
+            1,
+        )
+        .await?;
         Ok(Self { pool })
     }
 
@@ -180,9 +181,7 @@ impl TaskStore {
 
 /// Fixed task database path.
 pub fn task_db_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("task.db"))
+    crate::util::db::path_in_everyday_dir("task.db")
 }
 
 fn row_to_run(row: &sqlx::sqlite::SqliteRow) -> Result<TaskRunRecord> {

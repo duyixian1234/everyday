@@ -15,9 +15,9 @@
 
 use std::path::{Path, PathBuf};
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePool;
 
-use crate::error::{AgentError, Result};
+use crate::error::Result;
 
 /// Resolve the local SQLite database file path.
 ///
@@ -31,44 +31,16 @@ pub fn resolve_db_path(
     if let Some(p) = override_path {
         return Ok(PathBuf::from(p));
     }
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir
-        .join("everyday")
-        .join(format!("{module}-{account_name}.db")))
+    crate::util::db::path_in_everyday_dir(&format!("{module}-{account_name}.db"))
 }
 
 /// Open (creating if needed) the SQLite connection pool.
 ///
 /// Creates the parent directory automatically; creates the db file if absent.
-///
-/// `path` may also be a SQLite **URI** (`file:...?mode=memory&cache=shared`),
-/// which tests use to give several pools one shared in-memory database. A URI is
-/// parsed rather than handed to `.filename()`, because `.filename()` treats the
-/// whole string as a literal file name — every URI would collapse onto one
-/// on-disk file called `file:...`.
+/// The URI parsing lives in [`crate::util::db::connect`], which documents why a
+/// `file:...` path is parsed rather than handed to `.filename()`.
 pub async fn connect(path: &Path) -> Result<SqlitePool> {
-    let raw = path.to_string_lossy();
-    let opts = if raw.starts_with("file:") {
-        use std::str::FromStr;
-        SqliteConnectOptions::from_str(&raw)
-            .map_err(|e| AgentError::Config(format!("invalid sqlite uri '{raw}': {e}")))?
-            .create_if_missing(true)
-    } else {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-    };
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    Ok(pool)
+    crate::util::db::connect(path, 1).await
 }
 
 /// Open a private in-memory SQLite pool for tests.
@@ -90,6 +62,7 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
 /// Requires `#[cfg(test)]` callers only.
 #[cfg(test)]
 pub async fn open_memory_pool() -> SqlitePool {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
     SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(SqliteConnectOptions::new().in_memory(true))

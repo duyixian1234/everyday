@@ -996,9 +996,7 @@ impl From<&Config> for RssModuleConfig {
 impl Config {
     /// Return the canonical config file path.
     pub fn config_path() -> Result<PathBuf> {
-        let dir = dirs::config_dir()
-            .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-        Ok(dir.join("everyday").join("config.toml"))
+        crate::util::db::path_in_everyday_dir("config.toml")
     }
 
     /// Load from an explicit path.

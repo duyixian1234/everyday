@@ -28,10 +28,10 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::Row;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
+use sqlx::sqlite::{SqlitePool, SqliteRow};
 use std::collections::HashSet;
 
-use crate::error::{AgentError, Result};
+use crate::error::Result;
 use crate::modules::imap_utf7::canonical_folder_key;
 
 // ============ Types ============
@@ -119,34 +119,25 @@ const IX_ENVELOPES_FOLDER_SQL: &str = "CREATE INDEX IF NOT EXISTS ix_envelopes_a
 
 // ============ Connection ============
 
-fn mail_cache_db_path() -> Result<std::path::PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("mail_cache.db"))
-}
-
 /// Open (creating if needed) the mail_cache.db connection pool and ensure tables
 /// and indexes exist.
+///
+/// Unlike the other stores this one asks for **four** connections: mail sync
+/// walks folders concurrently (`email::sync_folders_concurrent`), so a
+/// single-connection pool would serialize it. Every other store is used
+/// serially and takes one.
 pub async fn open() -> Result<SqlitePool> {
-    let path = mail_cache_db_path()?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AgentError::Config(format!("create mail_cache.db parent dir: {e}")))?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(4)
-        .connect_with(opts)
-        .await?;
-    sqlx::query(CREATE_ENVELOPES_SQL).execute(&pool).await?;
-    sqlx::query(CREATE_FOLDER_STATE_SQL).execute(&pool).await?;
-    sqlx::query(IX_ENVELOPES_DATE_SQL).execute(&pool).await?;
-    sqlx::query(IX_ENVELOPES_FOLDER_SQL).execute(&pool).await?;
-    Ok(pool)
+    crate::util::db::open_in_everyday_dir(
+        "mail_cache.db",
+        &[
+            CREATE_ENVELOPES_SQL,
+            CREATE_FOLDER_STATE_SQL,
+            IX_ENVELOPES_DATE_SQL,
+            IX_ENVELOPES_FOLDER_SQL,
+        ],
+        4,
+    )
+    .await
 }
 
 // ============ folder_state operations ============
@@ -568,22 +559,14 @@ pub fn is_stale(state: &FolderState, now: DateTime<Utc>) -> bool {
 #[cfg(test)]
 pub(crate) async fn open_temp_pool() -> SqlitePool {
     let pool = crate::modules::local::open_memory_pool().await;
-    sqlx::query(CREATE_ENVELOPES_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(CREATE_FOLDER_STATE_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(IX_ENVELOPES_DATE_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query(IX_ENVELOPES_FOLDER_SQL)
-        .execute(&pool)
-        .await
-        .unwrap();
+    for ddl in [
+        CREATE_ENVELOPES_SQL,
+        CREATE_FOLDER_STATE_SQL,
+        IX_ENVELOPES_DATE_SQL,
+        IX_ENVELOPES_FOLDER_SQL,
+    ] {
+        sqlx::query(ddl).execute(&pool).await.unwrap();
+    }
     pool
 }
 

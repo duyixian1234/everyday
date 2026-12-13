@@ -42,9 +42,7 @@ pub struct SyncState {
 
 /// Where the state file lives: `<config_dir>/everyday/sync-state.json`.
 pub fn state_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("sync-state.json"))
+    crate::util::db::path_in_everyday_dir("sync-state.json")
 }
 
 /// Load the state file. Missing file → empty state; corrupted file → error

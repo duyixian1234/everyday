@@ -24,7 +24,7 @@
 
 use std::path::{Path, PathBuf};
 
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePool;
 
 use crate::error::{AgentError, Result};
 
@@ -40,9 +40,7 @@ pub const VIEW_CURRENT: &str = "current_state_view";
 /// exactly one `~/.config/everyday/memory.db` for the whole CLI. No
 /// per-account override is exposed.
 pub fn resolve_db_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("memory.db"))
+    crate::util::db::path_in_everyday_dir("memory.db")
 }
 
 /// Create the schema if it does not yet exist.
@@ -112,18 +110,7 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
 /// Open the memory database at an explicit path. Used by tests that point
 /// at a temp file. Always ensures schema and view exist.
 pub async fn open_at(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
+    let pool = crate::util::db::connect(path, 1).await?;
     create_schema(&pool).await?;
     Ok(pool)
 }

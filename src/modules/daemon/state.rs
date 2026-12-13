@@ -153,23 +153,16 @@ impl DaemonSources {
 
 // ─── Path ─────────────────────────────────────────────────────────────
 
-/// The everyday config dir: `<config_dir>/everyday`.
-fn config_everyday_dir() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday"))
-}
-
 /// Where the state file lives: `<config_dir>/everyday/daemon-state.json`.
 pub fn state_path() -> Result<PathBuf> {
-    Ok(config_everyday_dir()?.join("daemon-state.json"))
+    crate::util::db::path_in_everyday_dir("daemon-state.json")
 }
 
 /// Where the daemon file log lives: `<config_dir>/everyday/daemon.log`
 /// (ADR [F016](../../../docs/adr/F016-daemon-sync-scheduler.md) t4 — fixed
 /// INFO, append, no rotation).
 pub fn daemon_log_path() -> Result<PathBuf> {
-    Ok(config_everyday_dir()?.join("daemon.log"))
+    crate::util::db::path_in_everyday_dir("daemon.log")
 }
 
 // ─── Read / Write ─────────────────────────────────────────────────────

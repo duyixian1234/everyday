@@ -37,13 +37,11 @@
 //! - `cal_state(account, calendar_href, last_sync_at)` with PK
 //!   `(account, calendar_href)`: per-calendar freshness watermark.
 
-use std::path::{Path, PathBuf};
-
 use chrono::{DateTime, Duration, Utc};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use sqlx::{Executor, Row};
+use sqlx::Row;
+use sqlx::sqlite::SqlitePool;
 
-use crate::error::{AgentError, Result};
+use crate::error::Result;
 
 /// Cache freshness threshold, re-exported from the mail cache where it is
 /// defined once.
@@ -87,37 +85,16 @@ pub struct CachedEvent {
     pub end: String,
 }
 
-/// Resolve the cal cache db path: `~/.config/everyday/cal-cache.db`.
-fn cal_cache_db_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("cal-cache.db"))
-}
-
-/// Open the cal cache at an explicit path (creating if needed) and ensure the
-/// tables exist. Used by [`open`] and by callers that point at a test db.
-pub async fn open_at(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    pool.execute(CREATE_CAL_EVENTS_SQL).await?;
-    pool.execute(CREATE_CAL_STATE_SQL).await?;
-    pool.execute(IX_CAL_EVENTS_ACCOUNT_SQL).await?;
-    Ok(pool)
-}
+/// Statements that build the cal cache schema.
+const SCHEMA: &[&str] = &[
+    CREATE_CAL_EVENTS_SQL,
+    CREATE_CAL_STATE_SQL,
+    IX_CAL_EVENTS_ACCOUNT_SQL,
+];
 
 /// Open the default cal cache (`~/.config/everyday/cal-cache.db`).
 pub async fn open() -> Result<SqlitePool> {
-    open_at(&cal_cache_db_path()?).await
+    crate::util::db::open_in_everyday_dir("cal-cache.db", SCHEMA, 1).await
 }
 
 /// Replace every cached row for one calendar with `events`, and stamp the
@@ -242,12 +219,11 @@ pub mod tests {
     /// `local::open_memory_pool`'s docs.
     pub async fn tmp_pool() -> SqlitePool {
         let pool = crate::modules::local::open_memory_pool().await;
-        pool.execute(CREATE_CAL_EVENTS_SQL).await.unwrap();
-        pool.execute(CREATE_CAL_STATE_SQL).await.unwrap();
-        pool.execute(IX_CAL_EVENTS_ACCOUNT_SQL).await.unwrap();
+        for ddl in SCHEMA {
+            sqlx::query(*ddl).execute(&pool).await.unwrap();
+        }
         pool
     }
-
     fn ev(uid: &str, summary: &str) -> CachedEvent {
         CachedEvent {
             calendar_href: "/cal/work/".into(),

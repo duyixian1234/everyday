@@ -8,15 +8,13 @@
 //! All timestamps are stored as UTC RFC3339 strings (lexicographic order = chronological order)
 //! [L006](../../../docs/adr/L006-utc-storage-local-query.md).
 
-use std::path::PathBuf;
-
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::Row;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePool;
 
-use crate::error::{AgentError, Result};
+use crate::error::Result;
 use crate::modules::timeline::{SyncMode, TimelineEvent};
 
 // ============ SQL constants ============
@@ -48,35 +46,19 @@ const IX_EVENTS_TIME_SOURCE_SQL: &str = "CREATE INDEX IF NOT EXISTS ix_events_ti
 
 // ============ connection ============
 
-/// Resolve the timeline.db path: `~/.config/everyday/timeline.db`.
-fn timeline_db_path() -> Result<PathBuf> {
-    let dir = dirs::config_dir()
-        .ok_or_else(|| AgentError::Config("cannot determine config directory".into()))?;
-    Ok(dir.join("everyday").join("timeline.db"))
-}
-
 /// Open (creating if necessary) the timeline.db connection pool and ensure tables and indexes exist.
 pub async fn open() -> Result<SqlitePool> {
-    let path = timeline_db_path()?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(&path)
-        .create_if_missing(true);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(opts)
-        .await?;
-    sqlx::query(CREATE_EVENTS_SQL).execute(&pool).await?;
-    sqlx::query(CREATE_SYNC_STATE_SQL).execute(&pool).await?;
-    sqlx::query(UX_EVENTS_NATURAL_SQL).execute(&pool).await?;
-    sqlx::query(IX_EVENTS_TIME_SOURCE_SQL)
-        .execute(&pool)
-        .await?;
-    Ok(pool)
+    crate::util::db::open_in_everyday_dir(
+        "timeline.db",
+        &[
+            CREATE_EVENTS_SQL,
+            CREATE_SYNC_STATE_SQL,
+            UX_EVENTS_NATURAL_SQL,
+            IX_EVENTS_TIME_SOURCE_SQL,
+        ],
+        1,
+    )
+    .await
 }
 
 // ============ event writes ============
@@ -379,19 +361,14 @@ mod tests {
 
     async fn tmp_pool() -> SqlitePool {
         let pool = crate::modules::local::open_memory_pool().await;
-        sqlx::query(CREATE_EVENTS_SQL).execute(&pool).await.unwrap();
-        sqlx::query(CREATE_SYNC_STATE_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(UX_EVENTS_NATURAL_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(IX_EVENTS_TIME_SOURCE_SQL)
-            .execute(&pool)
-            .await
-            .unwrap();
+        for ddl in [
+            CREATE_EVENTS_SQL,
+            CREATE_SYNC_STATE_SQL,
+            UX_EVENTS_NATURAL_SQL,
+            IX_EVENTS_TIME_SOURCE_SQL,
+        ] {
+            sqlx::query(ddl).execute(&pool).await.unwrap();
+        }
         pool
     }
 

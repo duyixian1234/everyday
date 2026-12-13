@@ -503,8 +503,12 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 /// Temporary directory for snapshots, keyed by remote URL basename.
+///
+/// Falls back to the OS temp dir only if the config directory itself cannot be
+/// determined — snapshots are scratch data that is deleted on exit, so unlike a
+/// store it is better to keep working than to fail the sync.
 fn tmp_dir_for(dir_url: &str) -> PathBuf {
-    let dir = dirs::config_dir().unwrap_or_else(std::env::temp_dir);
+    let base = crate::util::db::everyday_dir().unwrap_or_else(|_| std::env::temp_dir());
     let key = dir_url
         .split('/')
         .rfind(|s| !s.is_empty())
@@ -513,10 +517,7 @@ fn tmp_dir_for(dir_url: &str) -> PathBuf {
     // exit, so concurrent runs (parallel tests, multi-command scripts) must not
     // share one directory — a shared dir gets deleted out from under peers
     // (VACUUM INTO CANTOPEN/IOERR on Unix; masked by file locks on Windows).
-    dir.join("everyday")
-        .join(".sync-tmp")
-        .join(key)
-        .join(rand_suffix())
+    base.join(".sync-tmp").join(key).join(rand_suffix())
 }
 
 // ============ state bookkeeping ============

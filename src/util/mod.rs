@@ -1,14 +1,16 @@
 //! Generic utility layer (`util`).
 //!
-//! Houses domain-agnostic, pure helper functions: CLI argument parsing
-//! ([`args`]), short unique ID generation ([`id`]), render-mode probing
-//! ([`json_mode`]), and leveled logging setup ([`logging`]).
+//! Houses domain-agnostic helpers: CLI argument parsing ([`args`]), short unique
+//! ID generation ([`id`]), render-mode probing ([`json_mode`]), leveled logging
+//! setup ([`logging`]), and the data-directory / SQLite pool plumbing shared by
+//! every store ([`db`]).
 //!
-//! Distinguished from `crate::shared` (stateful, IO-bearing shared
-//! facilities): `util` only holds small, pure helpers.
+//! Distinguished from `crate::shared` (which holds the app-wide config, output
+//! and error contracts): `util` holds helpers with no module-level policy.
 
 pub mod args;
 pub mod datetime;
+pub mod db;
 pub mod id;
 pub mod json_mode;
 pub mod logging;
