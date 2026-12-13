@@ -140,35 +140,11 @@ impl Executor for EmailModule {
     /// P3 health: cache DB openable + default account's keyring credential
     /// present (never IMAP — `everyday health` must stay local & fast).
     async fn health_check(&self) -> Result<crate::modules::HealthStatus> {
-        use crate::modules::HealthStatus;
-        // Cache DB must open.
-        let pool = match email_cache::open().await {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(HealthStatus::degraded(format!("cache db: {}", e.message())));
-            }
-        };
-        pool.close().await;
-        // Default account credential must exist (if any account is configured).
-        match self.config.resolve_account(None) {
-            Ok(account) => {
-                if crate::modules::auth::get_credential_with_user(
-                    "mail",
-                    &account.name,
-                    &account.username,
-                )
-                .is_ok()
-                {
-                    Ok(HealthStatus::healthy())
-                } else {
-                    Ok(HealthStatus::degraded(format!(
-                        "account '{}': no keyring credential (run `everyday auth login --module mail --account {}`)",
-                        account.name, account.name
-                    )))
-                }
-            }
-            Err(_) => Ok(HealthStatus::healthy()), // no account configured → nothing to check
-        }
+        let account = self
+            .config
+            .resolve_account(None)
+            .map(|a| (a.name.as_str(), a.username.as_str()));
+        crate::modules::cache_and_credential_health("mail", account, email_cache::open).await
     }
 }
 
@@ -1431,12 +1407,8 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 /// Parse an RFC 2822 mail date, used for cross-folder time sorting.
-/// Tolerant: strips parenthesis comments like "(UTC)".
 fn parse_mail_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    let cleaned = s.split('(').next().unwrap_or("").trim_end();
-    chrono::DateTime::parse_from_rfc2822(cleaned)
-        .ok()
-        .or_else(|| chrono::DateTime::parse_from_rfc2822(s).ok())
+    crate::util::datetime::parse_rfc2822(s)
 }
 
 /// Select a folder: try directly first (INBOX / ASCII / raw encoded name),

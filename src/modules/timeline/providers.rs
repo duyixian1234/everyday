@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use crate::config::{
@@ -81,11 +81,7 @@ impl TimelineProvider for MailProvider {
 
 /// Parse an RFC2822 mail date into a UTC DateTime.
 fn parse_mail_date(s: &str) -> Option<DateTime<Utc>> {
-    let cleaned = s.split('(').next().unwrap_or("").trim_end();
-    chrono::DateTime::parse_from_rfc2822(cleaned)
-        .ok()
-        .or_else(|| chrono::DateTime::parse_from_rfc2822(s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
+    crate::util::datetime::parse_rfc2822(s).map(|dt| dt.with_timezone(&Utc))
 }
 
 // ============ Timestamp resolution ============
@@ -190,36 +186,10 @@ impl TimelineProvider for CalProvider {
     }
 }
 
-/// Parse a NaiveDateTime string (e.g. "2026-07-11 14:00:00") into a UTC DateTime.
-/// Assumes the local timezone (CalDAV timestamps are mostly local floating times).
-///
-/// Returns None at DST boundaries (spring-forward gap / fall-back ambiguous),
-/// where the old `.unwrap()` would panic.
+/// Parse a calendar date-time string into UTC (RFC3339, or a floating value
+/// read as local time). See [crate::util::datetime::parse_floating].
 fn parse_naive_dt(s: &str) -> Option<DateTime<Utc>> {
-    // Try RFC3339 parsing (for timezone-bearing values).
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    // Try NaiveDateTime parsing (floating time, treated as local timezone).
-    let formats = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"];
-    for fmt in &formats {
-        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            // earliest() handles DST ambiguity (takes the earlier offset).
-            // None only occurs at a spring-forward gap - this NaiveDateTime does not exist locally.
-            return chrono::Local
-                .from_local_datetime(&ndt)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc));
-        }
-        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, fmt) {
-            let ndt = nd.and_hms_opt(0, 0, 0)?;
-            return chrono::Local
-                .from_local_datetime(&ndt)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc));
-        }
-    }
-    None
+    crate::util::datetime::parse_floating(s)
 }
 
 // ============ RSS ============

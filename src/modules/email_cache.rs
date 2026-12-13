@@ -540,17 +540,32 @@ fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
 /// apart.
 pub const STALENESS_THRESHOLD_SECS: i64 = 15 * 60;
 
-/// Whether a folder is stale (last_sync_at further from now than the threshold).
-/// Boundary: exactly equal to the threshold is NOT stale.
+/// The staleness rule itself, shared by every cache that keeps a watermark.
 ///
-/// `last_sync_at == None` (DB corruption / old schema / parse failure) is always
-/// treated as stale, forcing a re-sync; we no longer silently fall back to
-/// `Utc::now()`, which made "just synced" and "corrupted watermark" indistinguishable.
-pub fn is_stale(state: &FolderState, now: DateTime<Utc>) -> bool {
-    match state.last_sync_at {
+/// `None` (never synced, or a watermark that failed to parse — DB corruption /
+/// old schema) is always stale, forcing a re-sync. We no longer silently fall
+/// back to `Utc::now()`, which made "just synced" and "corrupted watermark"
+/// indistinguishable ([L013](../../docs/adr/L013-from-explicit-error.md)).
+///
+/// Boundary: exactly at the threshold is **not** stale.
+///
+/// This predicate exists because the callers used to each re-implement the
+/// comparison and had already diverged: the mail cache compared truncated
+/// seconds (`(now - t).num_seconds() > 900`) while the calendar cache compared
+/// instants (`now - t > Duration::seconds(900)`), so a watermark 900.5s old was
+/// fresh to mail and stale to cal. Comparing instants is the correct reading of
+/// [M005](../../docs/adr/M005-staleness-auto-sync.md), and it is what both get
+/// now.
+pub fn stale_at(last_sync_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    match last_sync_at {
         None => true,
-        Some(t) => (now - t).num_seconds() > STALENESS_THRESHOLD_SECS,
+        Some(t) => now - t > chrono::Duration::seconds(STALENESS_THRESHOLD_SECS),
     }
+}
+
+/// Whether a folder is stale (last_sync_at further from now than the threshold).
+pub fn is_stale(state: &FolderState, now: DateTime<Utc>) -> bool {
+    stale_at(state.last_sync_at, now)
 }
 
 /// Test helper: a fresh in-memory `mail_cache` pool with the schema created.
@@ -626,6 +641,33 @@ mod tests {
             is_stale(&state, now),
             "1 second past threshold should be stale"
         );
+    }
+
+    /// Sub-second precision must be honoured, and mail and cal must agree.
+    ///
+    /// Regression: the mail cache compared truncated whole seconds
+    /// (`(now - t).num_seconds() > 900`) while `cal_cache::is_stale` compared
+    /// instants, so a watermark 900.5s old was fresh to mail and stale to cal.
+    /// Both now share [`stale_at`], which compares instants.
+    #[test]
+    fn staleness_honours_sub_second_precision() {
+        let now = Utc::now();
+        let just_over = now - chrono::Duration::milliseconds(900_500);
+        assert!(
+            stale_at(Some(just_over), now),
+            "900.5s is past the 900s threshold"
+        );
+
+        let just_under = now - chrono::Duration::milliseconds(899_500);
+        assert!(
+            !stale_at(Some(just_under), now),
+            "899.5s is inside the threshold"
+        );
+    }
+
+    #[test]
+    fn stale_at_treats_a_missing_watermark_as_stale() {
+        assert!(stale_at(None, Utc::now()));
     }
 
     #[test]

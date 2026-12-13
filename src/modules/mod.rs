@@ -125,6 +125,42 @@ where
     }
 }
 
+/// Shared `health_check` body for the remote-integration modules: the cache DB
+/// must open, and the default account's keyring credential must be present.
+///
+/// Deliberately local-only — no IMAP / CalDAV probe — so `everyday health` stays
+/// fast and does not depend on an external service
+/// ([F012 P3](../../docs/adr/F012-architecture-deepening-phase.md)).
+///
+/// `open_cache` is the module's cache opener; `module` is the auth module key
+/// (`"mail"` / `"cal"`) and also the label in the remediation hint, so the two
+/// callers no longer each carry a 30-line copy that differs only by that string.
+pub(crate) async fn cache_and_credential_health<F, Fut>(
+    module: &str,
+    account: std::result::Result<(&str, &str), AgentError>,
+    open_cache: F,
+) -> Result<HealthStatus>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<sqlx::SqlitePool>>,
+{
+    let cache = db_health("cache", open_cache).await?;
+    if !cache.healthy {
+        return Ok(cache);
+    }
+    // No account configured → nothing to check.
+    let Ok((account_name, username)) = account else {
+        return Ok(HealthStatus::healthy());
+    };
+    if crate::modules::auth::get_credential_with_user(module, account_name, username).is_ok() {
+        Ok(HealthStatus::healthy())
+    } else {
+        Ok(HealthStatus::degraded(format!(
+            "account '{account_name}': no keyring credential (run `everyday auth login --module {module} --account {account_name}`)"
+        )))
+    }
+}
+
 /// clap subcommanding: each module declares its argument structure as data,
 /// and `cli.rs` converts it into a `clap::Command` tree. Single source of
 /// truth, avoiding duplicated parsing scattered inside `execute`. See

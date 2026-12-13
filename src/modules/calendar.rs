@@ -411,36 +411,14 @@ impl Executor for CalendarModule {
 
     /// P3 health: cache DB openable + default account's keyring credential
     /// present (no CalDAV network probe — `everyday health` must stay local &
-    /// fast). Mirrors the mail module's cache-db-then-keyring shape.
+    /// fast).
     async fn health_check(&self) -> Result<crate::modules::HealthStatus> {
-        use crate::modules::HealthStatus;
-        // Cache DB must open.
-        let pool = match crate::modules::cal_cache::open().await {
-            Ok(p) => p,
-            Err(e) => {
-                return Ok(HealthStatus::degraded(format!("cache db: {}", e.message())));
-            }
-        };
-        pool.close().await;
-        match self.config.resolve_account(None) {
-            Ok(account) => {
-                if crate::modules::auth::get_credential_with_user(
-                    "cal",
-                    &account.name,
-                    &account.username,
-                )
-                .is_ok()
-                {
-                    Ok(HealthStatus::healthy())
-                } else {
-                    Ok(HealthStatus::degraded(format!(
-                        "account '{}': no keyring credential (run `everyday auth login --module cal --account {}`)",
-                        account.name, account.name
-                    )))
-                }
-            }
-            Err(_) => Ok(HealthStatus::healthy()), // no account configured → nothing to check
-        }
+        let account = self
+            .config
+            .resolve_account(None)
+            .map(|a| (a.name.as_str(), a.username.as_str()));
+        crate::modules::cache_and_credential_health("cal", account, crate::modules::cal_cache::open)
+            .await
     }
 }
 
@@ -1322,34 +1300,12 @@ pub async fn search_for_search(
     }
 }
 
-/// Convert a calendar date string to a UTC DateTime. Mirrors the helper
-/// in providers.rs; duplicated here to avoid leaking the timeline module's
-/// internal helper. Returns None when parsing fails (DST boundary or
-/// unexpected format).
+/// Convert a calendar date string to a UTC DateTime.
+///
+/// Shared with the timeline's cal provider — both used to carry their own copy
+/// of this parser. See [`crate::util::datetime::parse_floating`].
 fn parse_naive_dt_to_utc(s: &str) -> Option<DateTime<Utc>> {
-    use chrono::TimeZone;
-    // RFC3339 first.
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    let formats = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"];
-    for fmt in &formats {
-        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return chrono::Local
-                .from_local_datetime(&ndt)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc));
-        }
-        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, fmt)
-            && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
-        {
-            return chrono::Local
-                .from_local_datetime(&ndt)
-                .earliest()
-                .map(|dt| dt.with_timezone(&Utc));
-        }
-    }
-    None
+    crate::util::datetime::parse_floating(s)
 }
 
 /// The single GLOB matcher + ranking used by every `CalBackend::search`.

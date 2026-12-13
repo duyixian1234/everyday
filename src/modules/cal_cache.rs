@@ -37,7 +37,7 @@
 //! - `cal_state(account, calendar_href, last_sync_at)` with PK
 //!   `(account, calendar_href)`: per-calendar freshness watermark.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::Row;
 use sqlx::sqlite::SqlitePool;
 
@@ -51,6 +51,7 @@ use crate::error::Result;
 /// ([M005](../../docs/adr/M005-staleness-auto-sync.md): "15 minutes is
 /// hardcoded. Not exposed as a config."),
 /// ([C004](../../docs/adr/C004-cal-event-cache.md)).
+#[cfg(test)]
 pub use crate::modules::email_cache::STALENESS_THRESHOLD_SECS;
 
 const CREATE_CAL_EVENTS_SQL: &str = "CREATE TABLE IF NOT EXISTS cal_events (\
@@ -198,18 +199,19 @@ pub async fn oldest_sync(pool: &SqlitePool, account: &str) -> Result<Option<Date
 ///
 /// `None` (never synced) is always stale. Otherwise the cache is stale once the
 /// oldest calendar's watermark is older than
-/// [`STALENESS_THRESHOLD_SECS`].
+/// [`STALENESS_THRESHOLD_SECS`]. The comparison itself lives in
+/// [`crate::modules::email_cache::stale_at`] so mail and cal cannot disagree.
 pub async fn is_stale(pool: &SqlitePool, account: &str, now: DateTime<Utc>) -> Result<bool> {
-    match oldest_sync(pool, account).await? {
-        None => Ok(true),
-        Some(last) => Ok(now - last > Duration::seconds(STALENESS_THRESHOLD_SECS)),
-    }
+    Ok(crate::modules::email_cache::stale_at(
+        oldest_sync(pool, account).await?,
+        now,
+    ))
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use chrono::{Duration, TimeZone};
 
     /// A fresh in-memory pool with the schema created.
     ///

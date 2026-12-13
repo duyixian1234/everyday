@@ -25,6 +25,61 @@ pub fn parse_rfc3339(s: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
+/// Parse an RFC 2822 / IMF-fixdate mail date, tolerating a trailing parenthesised
+/// comment such as `(UTC)`.
+///
+/// Mail servers emit both `Mon, 1 Jan 2026 00:00:00 +0000` and the same value
+/// with a zone comment appended; the comment is not part of the grammar, so it is
+/// stripped before the first attempt and the raw string is retried as-is.
+///
+/// Was duplicated between `email.rs` and `timeline/providers.rs`, differing only
+/// in the final `with_timezone(&Utc)` — the offset-preserving form is returned
+/// here so the caller decides.
+pub fn parse_rfc2822(s: &str) -> Option<DateTime<chrono::FixedOffset>> {
+    let cleaned = s.split('(').next().unwrap_or("").trim_end();
+    DateTime::parse_from_rfc2822(cleaned)
+        .ok()
+        .or_else(|| DateTime::parse_from_rfc2822(s).ok())
+}
+
+/// Parse a "floating" date-time string (no timezone) as local time, returning
+/// UTC.
+///
+/// Order: RFC3339 (carries its own offset) → `%Y-%m-%d %H:%M:%S` →
+/// `%Y-%m-%d %H:%M` → `%Y-%m-%d` (midnight). Floating values are interpreted in
+/// the machine's local zone, which is what CalDAV `DTSTART` without `TZID` means
+/// for our purposes.
+///
+/// Returns `None` in the spring-forward DST gap, where the local time does not
+/// exist; `.earliest()` resolves the fall-back ambiguity
+/// ([R004](../../docs/adr/R004-dst-boundary-dates.md)).
+///
+/// Was duplicated verbatim between `timeline/providers.rs` and `calendar.rs`,
+/// with a comment in the latter admitting it was a deliberate copy.
+pub fn parse_floating(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    const FORMATS: &[&str] = &["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"];
+    for fmt in FORMATS {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+            return Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
+        if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, fmt)
+            && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+        {
+            return Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .map(|dt| dt.with_timezone(&Utc));
+        }
+    }
+    None
+}
+
 /// Parse `--since YYYY-MM-DD` or relative duration `30m`/`2h`/`1d`/`7d`
 /// into a UTC `DateTime`. Sub-day precision is preserved: `--since 30m`
 /// returns `now - 30 minutes`.
@@ -105,6 +160,79 @@ mod tests {
         assert!(parse_rfc3339("not a date").is_none());
         assert!(parse_rfc3339("").is_none());
         assert!(parse_rfc3339("2026-13-99T99:99:99Z").is_none());
+    }
+
+    // ---- parse_rfc2822: the comment-stripping tolerance mail depends on ----
+
+    #[test]
+    fn parse_rfc2822_accepts_a_trailing_zone_comment() {
+        // Real-world form: the "(UTC)" suffix is not part of the grammar.
+        assert!(parse_rfc2822("Wed, 08 Jul 2026 08:29:31 +0000 (UTC)").is_some());
+    }
+
+    #[test]
+    fn parse_rfc2822_accepts_a_bare_date() {
+        let dt = parse_rfc2822("Wed, 1 Jul 2026 16:55:11 +0800").expect("must parse");
+        assert_eq!(dt.offset().local_minus_utc(), 8 * 3600);
+    }
+
+    #[test]
+    fn parse_rfc2822_preserves_the_offset() {
+        // The offset-preserving form is the point: callers convert themselves.
+        let dt = parse_rfc2822("Wed, 01 Jul 2026 00:55:26 -0700").unwrap();
+        assert_eq!(dt.offset().local_minus_utc(), -7 * 3600);
+    }
+
+    #[test]
+    fn parse_rfc2822_rejects_garbage() {
+        assert!(parse_rfc2822("invalid date").is_none());
+        assert!(parse_rfc2822("").is_none());
+    }
+
+    // ---- parse_floating: the four formats cal/mail actually emit ----
+
+    #[test]
+    fn parse_floating_handles_all_four_forms() {
+        assert!(parse_floating("2026-07-11T14:00:00+08:00").is_some());
+        assert!(parse_floating("2026-07-11 14:00:00").is_some());
+        assert!(parse_floating("2026-07-11 14:00").is_some());
+        assert!(parse_floating("2026-07-11").is_some());
+    }
+
+    #[test]
+    fn parse_floating_rfc3339_keeps_its_offset() {
+        // 14:00 +08:00 is 06:00 UTC regardless of the machine's timezone.
+        let dt = parse_floating("2026-07-11T14:00:00+08:00").unwrap();
+        assert_eq!(
+            dt,
+            DateTime::parse_from_rfc3339("2026-07-11T06:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn parse_floating_date_only_is_local_midnight() {
+        // A bare date is midnight *local*, which is what CalDAV floating
+        // timestamps mean; compare against the same construction.
+        let dt = parse_floating("2026-07-11").unwrap();
+        let expected = Local
+            .from_local_datetime(
+                &chrono::NaiveDate::from_ymd_opt(2026, 7, 11)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap(),
+            )
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(dt, expected);
+    }
+
+    #[test]
+    fn parse_floating_rejects_garbage() {
+        assert!(parse_floating("not a date").is_none());
+        assert!(parse_floating("2026/07/11").is_none());
     }
 
     #[test]
